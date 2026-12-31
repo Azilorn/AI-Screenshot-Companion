@@ -107,7 +107,7 @@ def start_detached(command: list[str]) -> subprocess.Popen:
 
 def open_window(sketches: store.Store, port: int, sketch_id: str | None) -> str:
     if sketch_id is not None:
-        sketches.load(sketch_id)
+        sketches.expect(sketch_id)
     window = running(sketches, port)
     if window:
         post(window, "/api/app/open", {"sketch": sketch_id})
@@ -122,6 +122,8 @@ def open_window(sketches: store.Store, port: int, sketch_id: str | None) -> str:
             time.sleep(0.2)
             window = running(sketches, port)
     window = running(sketches, port) or window
+    if sketch_id is not None and any(each.name == sketch_id for each in sketches.old_folders()):
+        return f"{store.NAME} is open and converting your sketches. {sketch_id} opens when that is done."
     return f"{store.NAME} is open ({window.get('sketch') or 'new sketch'})."
 
 

@@ -3,28 +3,24 @@
 #ifndef AppVersion
   #error Compile with build.py, which passes the version
 #endif
-; OldName and OldAppId are the program as it was called before 1.2.0, which Setup moves from.
 #ifdef Test
   #define AppName "AI-Screenshot-Companion Test"
   #define AppId "F711E4B9-D8A5-4936-A657-ACBA141F9098"
   #define ProgramFolder "AI-Screenshot-Companion-Test"
   #define OutputName "AI-Screenshot-Companion-Setup-Test"
-  #define OldName "Sketch Test"
-  #define OldAppId "8F4C2A1E-6B7D-4E59-9C3A-7D1B5E2F0A94"
 #else
   #define AppName "AI-Screenshot-Companion"
   #define AppId "FCC0CA34-2E17-481E-AAEF-B31C60DD5014"
   #define ProgramFolder "AI-Screenshot-Companion"
   #define OutputName "AI-Screenshot-Companion-Setup"
-  #define OldName "Sketch"
-  #define OldAppId "3D9A7C52-1E84-4B6F-A2D0-5C8E9F147B3A"
 #endif
 #define AppExe "AI-Screenshot-Companion.exe"
 #define CliExe "ai-screenshot-companion-cli.exe"
 #define Link "https://github.com/Azilorn/AI-Screenshot-Companion"
-#define UninstallKeys "Software\Microsoft\Windows\CurrentVersion\Uninstall\"
-#define UninstallKey UninstallKeys + "{" + AppId + "}_is1"
-#define OldUninstallKey UninstallKeys + "{" + OldAppId + "}_is1"
+#define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{" + AppId + "}_is1"
+#define ProgId ProgramFolder + ".sketch"
+#define ExtensionKey "Software\Classes\.sketch"
+#define UserChoiceKey "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.sketch\UserChoice"
 #define WebView2 "Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 [Setup]
@@ -55,6 +51,8 @@ SolidCompression=yes
 WizardStyle=modern
 ; The program is closed by its own shutdown command, which saves first. Nothing is ever killed.
 CloseApplications=no
+; Tells Explorer about .sketch files.
+ChangesAssociations=yes
 
 [Tasks]
 Name: desktopicon; Description: "Create a desktop shortcut"
@@ -67,9 +65,18 @@ Source: "dist\{#ProgramFolder}\*"; DestDir: "{app}"; Flags: ignoreversion recurs
 Source: "docs\third-party-licenses.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-; The move comes after the new files are in place and before the shortcuts are made.
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; BeforeInstall: MoveFromOld
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+
+; .sketch files, for this user. They open with a double-click and have the program's icon. If another
+; program already has the extension, it keeps it and this one is only listed under "Open with".
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\{#ProgId}"; ValueType: string; ValueData: "{#AppName} sketch"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#ProgId}\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExe},0"
+Root: HKCU; Subkey: "Software\Classes\{#ProgId}\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""
+Root: HKCU; Subkey: "{#ExtensionKey}"; Flags: uninsdeletekeyifempty
+Root: HKCU; Subkey: "{#ExtensionKey}\OpenWithProgids"; ValueType: string; ValueName: "{#ProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "{#ExtensionKey}"; ValueType: string; ValueData: "{#ProgId}"; Check: MayOwnExtension
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Open {#AppName}"; Flags: postinstall nowait skipifsilent
@@ -79,11 +86,8 @@ Type: filesandordirs; Name: "{app}\_internal"
 Type: dirifempty; Name: "{app}"
 
 [Code]
-// Setup's exit code when the files were installed but the old data was not moved.
-#define MoveFailedCode 10
-
 var
-  DeleteData, MoveFailed: Boolean;
+  DeleteData: Boolean;
 
 // Runs a command program. Output is what it printed, or why it could not be run. Code is the
 // program's exit code, or -1 if it could not be run.
@@ -126,15 +130,6 @@ var
   Code: Integer;
 begin
   Result := RunAt(CliPath, Parameters, Code, Output);
-end;
-
-// Where the program is installed under its old name, or ''.
-function OldFolder: String;
-begin
-  if not RegQueryStringValue(HKCU, '{#OldUninstallKey}', 'InstallLocation', Result) then
-    Result := ''
-  else
-    Result := AddBackslash(Result);
 end;
 
 // False if the command program is missing or cannot start, as after an update that was cut off.
@@ -191,73 +186,25 @@ var
   Output: String;
 begin
   Result := '';
-  if OldFolder <> '' then
-  begin
-    if SuppressibleMsgBox('{#OldName} is now called {#AppName}.' + #13#10#13#10
-      + 'Setup will save and close {#OldName}, and sessions waiting for a sketch will stop '
-      + 'waiting. It will then install {#AppName}, move your sketches and settings to its folder '
-      + 'and remove {#OldName}.', mbConfirmation, MB_OKCANCEL, IDOK) <> IDOK then
-      Result := 'Setup was cancelled, so nothing was closed or changed.';
-  end
-  else if not WizardSilent and ProgramRuns(CliPath)
+  if not WizardSilent and ProgramRuns(CliPath)
     and not (RunCli('shutdown --check', Output) and (Pos('Not in use', Output) = 1)) then
     if SuppressibleMsgBox('{#AppName} will be saved and closed to update it, and sessions waiting '
       + 'for a sketch will stop waiting.', mbConfirmation, MB_OKCANCEL, IDOK) <> IDOK then
       Result := 'The update was cancelled, so nothing was closed or changed.';
-  if (Result = '') and (OldFolder <> '') then
-    Result := ShutDown(OldFolder + 'sketch-cli.exe', '{#OldName}');
   if Result = '' then
     Result := ShutDown(CliPath, '{#AppName}');
 end;
 
-// Removes the program as it was called. Its silent uninstall never deletes data.
-procedure RemoveOld;
+// Whether no other program has .sketch files.
+function MayOwnExtension: Boolean;
 var
-  Command: String;
-  Code: Integer;
+  Owner: String;
 begin
-  if not RegQueryStringValue(HKCU, '{#OldUninstallKey}', 'QuietUninstallString', Command) then
-    Exit;
-  // "<path>" /SILENT
-  Delete(Command, 1, 1);
-  Command := Copy(Command, 1, Pos('"', Command) - 1);
-  if not Exec(Command, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE,
-    ewWaitUntilTerminated, Code) or (Code <> 0) then
-    SuppressibleMsgBox('{#OldName} could not be removed. You can remove it in Settings > Apps.',
-      mbInformation, MB_OK, IDOK);
-  Log('Removed {#OldName} with ' + Command + ', code ' + IntToStr(Code));
-end;
-
-// The program does the move, so that the rule is in one place. It also does it when it starts.
-procedure MoveFromOld;
-var
-  Code: Integer;
-  Output: String;
-begin
-  if not RunAt(CliPath, 'move-data', Code, Output) then
-  begin
-    // 23: both data folders exist, which leaves the old one and still removes the old program.
-    if Code <> 23 then
-    begin
-      MoveFailed := True;
-      Log('The data of {#OldName} was not moved. Setup will exit with code {#MoveFailedCode}.');
-      if OldFolder <> '' then
-        Output := Output + #13#10 + '{#OldName} was not removed. Run this Setup again once that is '
-          + 'put right.';
-      SuppressibleMsgBox(Output, mbError, MB_OK, IDOK);
-      Exit;
-    end;
-    SuppressibleMsgBox(Output, mbInformation, MB_OK, IDOK);
-  end;
-  RemoveOld;
-end;
-
-function GetCustomSetupExitCode: Integer;
-begin
-  if MoveFailed then
-    Result := {#MoveFailedCode}
-  else
-    Result := 0;
+  Result := not RegQueryStringValue(HKCR, '.sketch', '', Owner) or (Owner = '')
+    or (CompareText(Owner, '{#ProgId}') = 0);
+  if RegQueryStringValue(HKCU, '{#UserChoiceKey}', 'ProgId', Owner)
+    and (CompareText(Owner, '{#ProgId}') <> 0) then
+    Result := False;
 end;
 
 // Windows Settings > Apps runs UninstallString. /SILENT leaves out Inno's own question, and
@@ -286,7 +233,7 @@ var
   First: Integer;
 begin
   Result := '';
-  if RunCli('settings', Output) and (Pos('Data folder: ', Output) = 1) then
+  if RunCli('folder', Output) and (Pos('Data folder: ', Output) = 1) then
   begin
     First := Pos(#13#10, Output);
     Result := Copy(Output, 14, First - 14);
@@ -312,7 +259,7 @@ begin
     Box := TNewCheckBox.Create(Form);
     Box.Parent := Form;
     Box.SetBounds(ScaleX(16), ScaleY(48), Form.ClientWidth - ScaleX(32), ScaleY(20));
-    Box.Caption := 'Also delete my sketches and settings (moves them to the Recycle Bin)';
+    Box.Caption := 'Also delete my sketches and sent pictures (to the Recycle Bin)';
     Box.Checked := False;
 
     Folder := TNewStaticText.Create(Form);
@@ -373,10 +320,17 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Output: String;
+  Output, Owner: String;
 begin
+  // Only if it is still ours: another program may have taken the extension since.
+  if (CurUninstallStep = usPostUninstall) and RegQueryStringValue(HKCU, '{#ExtensionKey}', '', Owner)
+    and (CompareText(Owner, '{#ProgId}') = 0) then
+  begin
+    RegDeleteValue(HKCU, '{#ExtensionKey}', '');
+    RegDeleteKeyIfEmpty(HKCU, '{#ExtensionKey}');
+  end;
   // Before any file is removed, as the command program does the work.
   if (CurUninstallStep = usUninstall) and DeleteData and not RunCli('remove-data --yes', Output) then
-    SuppressibleMsgBox('Your sketches and settings were not deleted. {#AppName} is still being '
+    SuppressibleMsgBox('Your sketches were not deleted. {#AppName} is still being '
       + 'removed.' + #13#10#13#10 + Output, mbError, MB_OK, IDOK);
 end;

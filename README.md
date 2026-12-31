@@ -17,8 +17,8 @@ It is a Windows desktop program. It captures **any program on your screen**, and
 - **Layers.** Add, hide, lock, reorder and fade them. The screenshot sits on its own locked layer.
 - **Crop, resize, rotate and flip**, with undo.
 - **Your AI can ask you.** It opens the window with pictures, a question and choices, and carries on when you answer. It can ask for a capture too, but only you can take one, and it sees nothing until you press Send.
-- **Screens from any project.** Optional: a project can list its screens and the command that makes a picture of each.
-- **Saves as you draw.** Copy to the clipboard or export a PNG at any time.
+- **Sketches are ordinary files.** Each one is a single `.sketch` file that you can rename, copy and double-click in Explorer. It saves as you draw.
+- **Copy or export** a flat picture at any time.
 - **Scales up to 4K**, with an adjustable interface size.
 
 | Layers, colors and text | Several screenshots, each with its own note |
@@ -51,38 +51,28 @@ Read https://raw.githubusercontent.com/Azilorn/AI-Screenshot-Companion/main/AI-S
 ## Use it
 
 1. Ask your AI to open AI-Screenshot-Companion, or open it from the Start menu.
-2. Press **Capture**, or **Add picture** to paste, drag in or open a file.
+2. Press **Add scene** and choose **Open file**, **Capture** or **Blank page**. You can also paste a picture or drag one in.
 3. Draw, drop pins and write a note for each screenshot.
 4. Press **Send this one** or **Send ticked**.
+
+**Open** finds your earlier sketches. They are in `Documents\AI-Screenshot-Companion Files\Sketches`.
 
 Sending reaches your AI when it is waiting for you, which the skill sets up. If nothing is waiting, your work is saved and you get a line to paste into any AI chat that can read files on your PC. **Copy** works for chats that only take pasted pictures.
 
 Some programs block screen capture, such as video players with protected films. AI-Screenshot-Companion then says so and adds nothing. A game or chat overlay that covers the whole screen can also stop a window from being captured: use Screen or Area, or close the overlay.
 
-### Screens from your own project (optional)
-If your project can make its own screenshots, add a `companion-screens.json` to its folder:
-
-```json
-{
-  "screens": ["home", "settings-page"],
-  "command": ["node", "tools/shot.js", "{name}", "{out}", "{width}", "{height}"]
-}
-```
-
-Choose the folder in **Settings**, and its screens appear under **Add picture**. The command runs once for each screen and must write a PNG to `{out}`. Before it runs for the first time, you are shown the command and asked to approve it, and again if it changes. There are examples for [a website](docs/examples/website) and [any script](docs/examples/script).
-
-Godot projects can use this too, or a `tools/screenshots.gd` as described in [docs/design.md](docs/design.md).
-
 ## Update
 
-Run the newer installer. It saves and closes the program first, and keeps your sketches and settings.
+Run the newer installer. It saves and closes the program first, and keeps your sketches.
+
+**From version 1:** each sketch becomes a `.sketch` file the first time 2.0 starts. The originals are kept in `Documents\AI-Screenshot-Companion Files\Old format`. Delete that folder yourself once you are happy. The project screens feature of version 1 is gone: use **Capture**, or let your AI add picture files.
 
 ## Uninstall
 
 Open Windows **Settings > Apps > Installed apps**, find **AI-Screenshot-Companion** and choose **Uninstall**.
 
 - **Your sketches are kept** unless you tick the box to delete them. They are in `Documents\AI-Screenshot-Companion Files`.
-- **If you tick it,** your sketches and settings go to the Recycle Bin. If Windows cannot put them there, nothing in that folder is deleted for good.
+- **If you tick it,** the sketches in that folder go to the Recycle Bin. Sketches you saved anywhere else are never touched. If Windows cannot put them there, nothing in that folder is deleted for good.
 - **What the uninstaller does not remove:** the skill and any note your AI added to your instruction files. [AI-SETUP.md](AI-SETUP.md#removing-it) says how to remove them.
 
 ## Disclaimers
@@ -92,9 +82,9 @@ Open Windows **Settings > Apps > Installed apps**, find **AI-Screenshot-Companio
 - **Unsigned installer.** Windows cannot confirm who published it. Download it only from this repo's releases.
 - **What you send goes to your AI.** The program has no account, tracking or upload of its own, and its local server only accepts connections from your PC. When you press Send, your AI agent reads the pictures and notes, and its provider's terms and privacy policy apply. Do not send passwords, personal details or confidential work unless you are allowed to.
 - **Captures can show more than you meant,** such as a notification or a name in a window title. Look at each picture before you send it.
-- **Project commands run on your PC as you.** Approve one only if you trust the project. Approval covers the command you were shown, not later changes to the scripts it runs. A Godot project you choose in Settings runs its script without asking.
+- **Sketch files from other people** can hold text that your AI will read. Open only files you trust, and check the notes before you send them on.
 - **AI makes mistakes.** Your agent can misread a drawing or a note. Check what it does.
-- **Not affiliated** with Anthropic, OpenAI, Microsoft, Godot or any other company named here.
+- **Not affiliated** with Anthropic, OpenAI, Microsoft or any other company named here.
 
 ## Credits
 

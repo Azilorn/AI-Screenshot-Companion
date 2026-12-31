@@ -10,16 +10,15 @@ An installed Windows program. Its commands run from any folder:
 - PowerShell: `& "$env:LOCALAPPDATA\Programs\AI-Screenshot-Companion\ai-screenshot-companion-cli.exe" COMMAND`
 - Bash: `"$LOCALAPPDATA/Programs/AI-Screenshot-Companion/ai-screenshot-companion-cli.exe" COMMAND`
 
-They are written `companion COMMAND` below. If the file does not exist, the program is not installed: say so and point to https://github.com/Azilorn/AI-Screenshot-Companion. A saved drawing is called a sketch. Sketches are in `Documents\AI-Screenshot-Companion Files`.
+They are written `companion COMMAND` below. If the file does not exist, the program is not installed: say so and point to https://github.com/Azilorn/AI-Screenshot-Companion. A saved drawing is called a sketch. Each is one `.sketch` file, in `Documents\AI-Screenshot-Companion Files\Sketches` unless the person put it elsewhere. Do not change those files yourself.
 
 Ways to put a picture in a sketch:
-- `--image PATH`: a file you already have.
+- `--image PATH`: a picture file. If the project has its own way to take screenshots, run that first and pass the files.
 - `--capture "what to capture"`: asks the person for a capture of any program on their screen. Only they can take it, and you see nothing until they press Send. Say why you need it. Never capture their screen another way because they have not answered.
-- `--screen NAME`: a screen of a project that can make its own pictures, through a `companion-screens.json` or, for Godot, a `tools/screenshots.gd`. The project is chosen in the program's settings, or with `--project PATH`. If a command says that the project's command is not approved, the person approves it in the window. You cannot, and must not try to: do not edit the settings file.
 
 ## Opening it for the person
 1. If they named pictures or screens, run `companion new --title "..." --image PATH` (repeat `--image` for more, or use `--capture "..."` for something on their screen) and note the ID it prints.
-2. `companion open [ID]`. It opens the window, or switches the open one to that sketch after saving.
+2. `companion open [ID or path of a .sketch file]`. It opens the window, or switches the open one to that sketch after saving.
 3. Start `companion wait --label "<this session's task in a few words>"` in the background, if you can run background commands. It ends when a sketch is sent. Do not poll it. If you cannot, tell the person to press Send and paste the line they get.
 4. Reply in one line.
 

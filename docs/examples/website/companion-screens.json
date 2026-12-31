@@ -1,6 +1,0 @@
-{
-  "screens": ["home", "about", "settings-page"],
-  "command": ["npx", "--no-install", "playwright", "screenshot", "--viewport-size={width},{height}",
-              "http://localhost:3000/{name}", "{out}"],
-  "seconds": 60
-}

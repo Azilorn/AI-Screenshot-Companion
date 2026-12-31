@@ -9,7 +9,6 @@ You are an AI agent, and a person has asked you to set up AI-Screenshot-Companio
 - If this file exists, it is already installed. Run it with `--version` and compare with the latest release:
   `%LOCALAPPDATA%\Programs\AI-Screenshot-Companion\ai-screenshot-companion-cli.exe`
 
-- If the folder `%LOCALAPPDATA%\Programs\Sketch` exists, they have the older version, called Sketch. Setup replaces it and moves its sketches, and asks about that on screen. In that case do not install silently: the person runs the installer in step 4.
 
 ## 2. Tell the person what they are installing
 Say this in your own words before downloading:
@@ -45,7 +44,7 @@ $setup = Start-Process "$dir\AI-Screenshot-Companion-Setup.exe" -ArgumentList '/
 $setup.ExitCode
 ```
 
-`0` means it installed. Anything else means that it did not finish: say so, and let the person run it themselves. A silent install skips the questions, so tell the person first that it adds a desktop shortcut, and that an open older version is saved and closed. Never turn off Windows security features to make it run.
+`0` means it installed. Anything else means that it did not finish: say so, and let the person run it themselves. A silent install skips the questions, so tell the person first that it adds a desktop shortcut, and that an open older version is saved and closed. Updating from version 1 also turns each sketch into a `.sketch` file the first time the program starts. The originals are kept. Never turn off Windows security features to make it run.
 
 **Some agent apps run programs in a private area** that the rest of Windows does not see. If you installed it yourself, ask the person to look for AI-Screenshot-Companion in their Start menu. If it is not there, they need to run the installer themselves.
 
@@ -82,19 +81,14 @@ If the agent has no skills, replace "used through the skill" with the path of th
 
 If the instruction file is shared through git, say that the note will reach everyone who uses the project, including people who have not installed the program.
 
-## 8. Let the project make its own pictures (optional, Ask)
-Offer this only if the project already has a way to take screenshots by command, or the person asks for one. Otherwise the **Capture** button is enough.
-
-Add a `companion-screens.json` to the project folder. The format and two examples are in [docs/examples](https://github.com/Azilorn/AI-Screenshot-Companion/tree/main/docs/examples). Show the person the file first. They choose the folder in Settings and approve the command in the window. Only they can approve it: do not edit the program's settings file.
-
-## 9. Report back
+## 8. Report back
 Say what was installed and where, which files you added or changed, and how to undo it.
 
 ## Removing it
 Ask first, and do only the parts they want:
 1. **Program:** the person opens Settings > Apps > Installed apps, and uninstalls AI-Screenshot-Companion. Their sketches are kept unless they tick the box, which sends them to the Recycle Bin.
 2. **Skill:** delete the `ai-screenshot-companion` folder you added in step 6.
-3. **Project note:** remove the section you added in step 7, and the `companion-screens.json` from step 8 if you made it, and nothing else.
+3. **Project note:** remove the section you added in step 7 and nothing else.
 4. **Download:** delete the two files from step 3, and their folder only if it is then empty.
 
 Never delete `Documents\AI-Screenshot-Companion Files` yourself: it holds the person's sketches.

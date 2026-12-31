@@ -1,7 +1,7 @@
 """Sketches on disk, and what server.py and companion.py share. docs/design.md is the contract.
 
-This is the only code that reads or writes the data folder. It also makes the pictures of the
-project chosen in settings.json: with the command in its companion-screens.json, or in Godot.
+This is the only code that reads or writes the data folder and sketch files. A sketch is one
+.sketch file, a zip; it may have been made by someone else, so everything in it is checked.
 """
 
 import contextlib
@@ -14,11 +14,13 @@ import secrets
 import shutil
 import stat
 import struct
-import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
+import zipfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,17 +35,19 @@ COMMAND = (f'"{Path(sys.executable).with_name("ai-screenshot-companion-cli.exe")
 # build.py --test marks its program, which then never uses the real data or port by default.
 TEST = FROZEN and (SOURCE / "test-variant").is_file()
 DATA_NAME = f"{NAME} Test Files" if TEST else f"{NAME} Files"
-OLD_DATA_NAME = "Sketch Test Files" if TEST else "Sketch Files"  # before version 1.2.0
 try:
     VERSION = (SOURCE / "VERSION").read_text(encoding="utf-8").strip()
 except OSError:
     VERSION = "unknown"
-SETTINGS = ("project", "godot")
-NO_PROJECT = ("No project folder is chosen. Choose one in Settings, or run: "
-              f"{COMMAND} settings --project PATH")
+# In the data folder. SKETCHES holds nothing but .sketch files. "sketches" is where versions
+# before 2.0.0 kept a folder for each sketch: on Windows the two names are one folder.
+SKETCHES, SENT, UNSAVED, OLD_FORMAT = "Sketches", "Sent", "Unsaved", "Old format"
+OLD_SKETCHES = "sketches"
 # What the program itself makes in the data folder, and so all that remove-data takes away.
-OWN_FOLDERS = ("sketches", "listeners", "webview")
-_OWN = r"(app-\d{1,5}\.json|window\.json|app\.log|settings\.json|approvals\.json)"
+OWN_FOLDERS = (SKETCHES, OLD_SKETCHES, SENT, UNSAVED, OLD_FORMAT, "listeners", "webview")
+_OWN = (r"(app-\d{1,5}\.json|window\.json|app\.log|settings\.json|approvals\.json|known\.json"
+        r"|converted\.json|convert\.lock"
+        r"|known\.lock|converting\.json)")
 OWN_FILES = re.compile(rf"{_OWN}|\.{_OWN}\.[0-9a-f]{{8}}\.tmp")
 DEFAULT_PORT = 8797 if TEST else 8766
 # Seconds Setup and the uninstaller wait for a data folder in use. The web view was measured to hold
@@ -52,43 +56,62 @@ LOCK_WAIT = 60
 PROBE = ".sketch-probe"  # what an item is called while remove-data tries whether it is free
 # Recycle, without any question or window; FOFX_RECYCLEONDELETE and FOFX_EARLYFAILURE.
 RECYCLE_FLAGS = 0x40 | 0x10 | 0x4 | 0x400 | 0x80000 | 0x100000
-MAX_BYTES = 32 * 1024 * 1024
+MAX_BYTES = 32 * 1024 * 1024  # a picture, or a request
 MAX_PINS = 200  # on one sent page
 MAX_PIN_VALUE = 100000
 STALE_SECONDS = 5.0
-RENDER_SECONDS = 180
 READ_SECONDS = 3.0  # how long a send waits for its listener to read it
-TAIL = 20
-TAIL_BYTES = 64 * 1024  # of a program's output, the most that is read back
-MOST_LOG_BYTES = 50 * 1024 * 1024  # a program that writes more is stopped
 BLANK_SIZE = (1280, 720)
-SHOT_SIZES = ("1280x720", "1920x1080", "2560x1440", "3840x2160")  # the first is the default
 LOG_BYTES = 100 * 1024
 NOTE_CHARS = 20000  # the most a screenshot's note may hold
 MOST_CAPTURES = 4  # that an AI may ask for in one sketch
-SCREENS_FILE = "companion-screens.json"  # in a project folder: its screens and what draws them
-SCREENS_FILE_BYTES = 256 * 1024
-MOST_SCREENS = 500
-MOST_ARGUMENTS = 40
-ARGUMENT_CHARS = 2000
-COMMAND_SECONDS = 60  # for one screen, unless the file says otherwise
-MOST_COMMAND_SECONDS = 600
-SCREEN_NAME = re.compile(r"[A-Za-z0-9_-]{1,60}")
-PLACEHOLDER = re.compile(r"\{([A-Za-z_]+)\}")
-PLACEHOLDERS = ("name", "out", "width", "height", "project")
-# What cmd.exe reads as something other than text, in or out of quotes, as it may read a batch
-# file's arguments more than once.
-CMD_UNSAFE = frozenset('&|<>^%!"()\r\n\0')
-PROGRAM_TYPES = (".com", ".exe", ".bat", ".cmd")
 ID = re.compile(r"[a-z0-9-]{1,40}")
 IMAGE = re.compile(r"[0-9a-f]{16}\.(png|jpg|webp)")
 IMAGE_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
+# A .sketch file: these two kinds of names and no others, within these limits.
+SUFFIX = ".sketch"
+DOCUMENT = "sketch.json"
+ENTRY = re.compile(r"sketch\.json|images/[0-9a-f]{16}\.(png|jpg|webp)")
+MOST_ENTRIES = 2000
+MOST_DIRECTORY_BYTES = 512 * 1024  # of the zip's list of entries, which is read whole
+MOST_FILE_BYTES = 1024 * 1024 * 1024
+MOST_UNPACKED_BYTES = 1024 * 1024 * 1024
+# A save request is at most MAX_BYTES, and a sketch.json holds little more than one. The same limit
+# for writing and reading.
+MOST_DOCUMENT_BYTES = MAX_BYTES + 256 * 1024
+TOO_LARGE = ("This sketch is too large to save: its drawing data is over 32 MB. Remove some strokes, "
+             "or split it between two sketches.")
+# What the page writes in an object: colors, and how far a number may go.
+COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+DEFAULT_COLOR = "#e5383b"
+MOST_COORDINATE = 1_000_000
+MOST_OBJECT_SIZE = 10_000
+MOST_TEXT = 100_000
+MOST_SIDE = 65535
+MOST_PIXELS = 200_000_000
+# File names.
+UNTITLED = "Untitled sketch"
+NAME_CHARS = 100
+MOST_PATH = 250  # Windows' 260, with a margin
+REFUSED = '<>:"/\\|?*'
+BIDI = "\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"  # turn a name around
+RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+            *(f"{each}{n}" for each in ("COM", "LPT") for n in "0123456789\u00b9\u00b2\u00b3")}
+UNSAVED_SECONDS = 7 * 24 * 3600  # how long a picture that is in no file is kept
 
 
 class StoreError(Exception):
     def __init__(self, message: str, status: int = 400) -> None:
         super().__init__(message)
         self.status = status
+
+
+class BadSketch(StoreError):
+    """A .sketch file that is damaged or is not one. It is never changed."""
+
+    def __init__(self, path: Path, why: str) -> None:
+        super().__init__(f"This sketch file is damaged or is not a sketch, so it was not opened or "
+                         f"changed:\n{path}\n({why})", 422)
 
 
 def port() -> int:
@@ -260,374 +283,6 @@ def _rename_once_free(source: Path, target: Path, seconds: float) -> None:
             time.sleep(0.2)
 
 
-def _app_ports(folder: Path) -> list[int]:
-    """The ports a window has written its state for in the folder."""
-    found = (re.fullmatch(r"app-(\d{1,5})\.json", path.name) for path in folder.glob("app-*.json"))
-    return sorted(int(match.group(1)) for match in found if match)
-
-
-def _is_sketch_data(folder: Path) -> bool:
-    """Whether Sketch made this folder, and not someone who only named theirs the same. It holds a
-    sketch, or Sketch's settings beside a file of its window. Nothing is changed in finding out."""
-    if any(folder.glob("sketches/*/sketch.json")):
-        return True
-    found = _read_object(folder / "settings.json")
-    return (bool(found) and found.keys() <= set(SETTINGS)
-            and ((folder / "window.json").is_file() or bool(_app_ports(folder))))
-
-
-def stranded_data() -> Path | None:
-    """Sketch's data in SKETCH_HOME while ASC_HOME is not set, which is not moved and which the
-    installed program therefore does not use. Else None."""
-    given = os.environ.get("SKETCH_HOME")
-    if not FROZEN or not given or os.environ.get("ASC_HOME"):
-        return None
-    old = Path(given)
-    return old if old.is_absolute() and _is_sketch_data(old) else None
-
-
-def move_old_data(seconds: float = 10) -> Path | None:
-    """Gives the data folder of Sketch, as the program was called, its new name. One rename of
-    the whole folder: nothing is ever copied, merged or deleted. Raises if it cannot be done, so
-    that the new folder is not made and the old work left behind. Answers the old folder if it
-    was left alone because both exist, else None. A folder Sketch did not make is not touched.
-
-    Only the installed program does this. The folders are the ones in Documents, or those in
-    SKETCH_HOME and ASC_HOME if both are set; with only one set, nothing is moved."""
-    old, new = os.environ.get("SKETCH_HOME"), os.environ.get("ASC_HOME")
-    if not FROZEN or bool(old) != bool(new):
-        return None
-    new = data_folder()
-    old = Path(old) if old else documents() / OLD_DATA_NAME
-    if not old.is_absolute() or not _is_sketch_data(old):
-        return None
-    if os.path.lexists(new):
-        return None if new.is_dir() and os.path.samefile(old, new) else old
-    try:
-        _rename_once_free(old, new, seconds)
-    except OSError as problem:
-        if not old.is_dir() and new.is_dir():
-            return None  # another start moved it just now
-        raise StoreError(f"Your sketches could not be moved, so they are still here:\n{old}\n\n"
-                         f"They belong here now:\n{new}\n\nClose whatever is using the old folder, "
-                         f"such as Sketch, and try again.\n\n({problem.strerror})", 409) from None
-    return None
-
-
-def project_config(project: Path) -> dict | None:
-    """The checked contents of the folder's companion-screens.json, or None if it has none."""
-    path = Path(project) / SCREENS_FILE
-    if not os.path.lexists(path):
-        return None
-
-    def bad(why: str) -> StoreError:
-        return StoreError(f"{path}: {why}")
-
-    try:
-        with open(path, "rb") as file:
-            data = file.read(SCREENS_FILE_BYTES + 1)
-    except OSError as problem:
-        raise bad(f"cannot be read ({problem.strerror})") from None
-    if len(data) > SCREENS_FILE_BYTES:
-        raise bad("is larger than 256 KB")
-    try:
-        found = json.loads(data.decode("utf-8-sig"))
-    except (ValueError, RecursionError) as problem:
-        raise bad(f"is not valid JSON ({problem})") from None
-    if not isinstance(found, dict):
-        raise bad("must hold a JSON object")
-    if unknown := sorted(found.keys() - {"screens", "command", "seconds"}):
-        raise bad(f"has an unknown key '{unknown[0][:40]}'. It may hold 'screens', 'command' and 'seconds'")
-    screens, command = found.get("screens"), found.get("command")
-    seconds = found.get("seconds", COMMAND_SECONDS)
-    if not isinstance(screens, list) or not 1 <= len(screens) <= MOST_SCREENS:
-        raise bad(f"'screens' must be a list of 1 to {MOST_SCREENS} names")
-    for name in screens:
-        if not isinstance(name, str) or not SCREEN_NAME.fullmatch(name):
-            raise bad(f"'{str(name)[:70]}' is not a screen name: use up to 60 letters, digits, _ and -")
-    if len(set(screens)) != len(screens):
-        raise bad("'screens' names one screen twice")
-    if not isinstance(command, list) or not 1 <= len(command) <= MOST_ARGUMENTS:
-        raise bad(f"'command' must be a list of 1 to {MOST_ARGUMENTS} texts, the program first")
-    for part in command:
-        # Printable only, so that what the approval shows is what runs.
-        if not isinstance(part, str) or len(part) > ARGUMENT_CHARS or not part.isprintable():
-            raise bad(f"each part of 'command' must be one line of at most {ARGUMENT_CHARS} "
-                      "printable characters")
-        if unknown := [word for word in PLACEHOLDER.findall(part) if word not in PLACEHOLDERS]:
-            raise bad(f"'command' has an unknown placeholder {{{unknown[0][:40]}}}")
-    if not command[0].strip() or set(PLACEHOLDER.findall(command[0])) - {"project"}:
-        raise bad("'command' must start with a program; only {project} may be used in it")
-    if not any("{out}" in part for part in command[1:]):
-        raise bad("'command' must say where to write the picture, with {out}")
-    if type(seconds) is not int or not 1 <= seconds <= MOST_COMMAND_SECONDS:
-        raise bad(f"'seconds' must be a whole number from 1 to {MOST_COMMAND_SECONDS}")
-    return {"screens": screens, "command": command, "seconds": seconds}
-
-
-def project_kind(project: Path) -> str | None:
-    """'file' for a companion-screens.json, which comes first; 'godot'; else None."""
-    if os.path.lexists(Path(project) / SCREENS_FILE):
-        return "file"
-    return "godot" if (Path(project) / "project.godot").is_file() else None
-
-
-def screen_names(project: Path) -> list[str]:
-    """The screens of a project: those its companion-screens.json names, else those its
-    tools/screenshots.gd can draw, read from its SCREENS array."""
-    if config := project_config(project):
-        return config["screens"]
-    try:
-        text = (Path(project) / "tools" / "screenshots.gd").read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        raise StoreError(f"This project has no readable tools/screenshots.gd, which {NAME} uses "
-                         f"to draw its screens: {project}") from None
-    found = re.search(r"const SCREENS\b[^=]*=\s*\[(.*?)\]", text, re.DOTALL)
-    if not found:
-        raise StoreError(f"No SCREENS array in tools/screenshots.gd of {project}")
-    return re.findall(r'"([a-z0-9_]+)"', found.group(1))
-
-
-def check_project(value: str) -> Path:
-    folder = Path(value)
-    if not project_kind(folder):
-        raise StoreError(f"Not a folder {NAME} can draw screens from (it has no {SCREENS_FILE} and "
-                         f"no project.godot): {folder}")
-    screen_names(folder)
-    return folder.resolve()
-
-
-def check_godot(value: str) -> Path:
-    program = Path(value)
-    # A .bat or .cmd would be run through a shell.
-    if not program.is_file() or (os.name == "nt" and program.suffix.lower() != ".exe"):
-        raise StoreError(f"Not a program {NAME} can run as Godot: {program}")
-    return program.resolve()
-
-
-def check_screens(names: object, project: Path) -> list[str]:
-    """The names without repeats, once every one is known."""
-    if not isinstance(names, list) or not names:
-        raise StoreError("'screens' must be a list of screen names")
-    known = screen_names(project)
-    for name in names:
-        if name not in known:
-            raise StoreError(f"Unknown screen '{str(name)[:40]}'")
-    return list(dict.fromkeys(names))
-
-
-def check_size(value: object) -> str:
-    if value not in SHOT_SIZES:
-        raise StoreError("'size' must be one of " + ", ".join(SHOT_SIZES))
-    return value
-
-
-def kill_tree(process: subprocess.Popen) -> None:
-    """Ends a render's program and what it started: Godot's console exe runs a second process."""
-    if os.name == "nt" and process.poll() is None:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],
-                       stdin=subprocess.DEVNULL, capture_output=True,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
-    process.kill()
-
-
-def not_approved(project: Path) -> StoreError:
-    return StoreError(
-        f"The command in {SCREENS_FILE} of {project} is not approved, so it was not run. Approve it "
-        f"in the {NAME} window: choose that folder in Settings, then press Add picture, tick a screen "
-        "and press Add screens.", 403)
-
-
-class _JobLimits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-    _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
-                ("flags", ctypes.c_uint32), ("least_set", ctypes.c_size_t), ("most_set", ctypes.c_size_t),
-                ("processes", ctypes.c_uint32), ("affinity", ctypes.c_size_t),
-                ("priority", ctypes.c_uint32), ("scheduling", ctypes.c_uint32),
-                ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
-
-
-@contextlib.contextmanager
-def _contained(command: list[str] | str, **options):
-    """Popen, without a window, whose program and all that it starts end with this block. On Windows
-    a job object holds them, so that nothing left running keeps a file open."""
-    if os.name != "nt":
-        with subprocess.Popen(command, **options) as process:
-            yield process
-        return
-    kernel32 = ctypes.WinDLL("kernel32")
-    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
-    kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    ntdll = ctypes.WinDLL("ntdll")
-    ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
-    job = kernel32.CreateJobObjectW(None, None)
-    limits = _JobLimits(flags=0x2000)  # end all when the last handle closes, as when this program ends
-    kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
-    try:
-        # Suspended until it is in the job, so that nothing it starts can be outside.
-        with subprocess.Popen(command, creationflags=subprocess.CREATE_NO_WINDOW | 0x4, **options) as process:
-            try:
-                kernel32.AssignProcessToJobObject(job, int(process._handle))
-                ntdll.NtResumeProcess(int(process._handle))
-                yield process
-            finally:
-                kernel32.TerminateJobObject(job, 1)
-    finally:
-        kernel32.CloseHandle(job)
-
-
-def _run(command: list[str] | str, log: Path, seconds: float, started, slow: str, cannot: str,
-         cwd: Path | None = None, env: dict | None = None) -> int:
-    """Runs a program without a window, its output in `log`, and ends all it started if it takes
-    too long. Answers its exit code."""
-    try:
-        with open(log, "wb") as out, _contained(
-                command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, cwd=cwd,
-                env=env) as process:
-            try:
-                if started:
-                    started(process)
-                deadline = time.monotonic() + seconds
-                while True:
-                    try:
-                        return process.wait(max(0, min(0.2, deadline - time.monotonic())))
-                    except subprocess.TimeoutExpired:
-                        if os.fstat(out.fileno()).st_size > MOST_LOG_BYTES:
-                            kill_tree(process)
-                            raise _failed(f"Stopped: it wrote more than {MOST_LOG_BYTES >> 20} MB "
-                                          "of output", log) from None
-                        if time.monotonic() >= deadline:
-                            raise
-            except BaseException:
-                kill_tree(process)
-                raise
-    except subprocess.TimeoutExpired:
-        raise _failed(slow, log) from None
-    except OSError as problem:
-        raise StoreError(cannot.format(problem), 500) from None
-
-
-def _failed(why: str, log: Path) -> StoreError:
-    with open(log, "rb") as file:
-        file.seek(max(0, file.seek(0, os.SEEK_END) - TAIL_BYTES))
-        lines = file.read(TAIL_BYTES).decode("utf-8", "replace").splitlines()
-    return StoreError("\n".join([why, *lines[-TAIL:]]), 500)
-
-
-def find_program(name: str, project: Path) -> Path:
-    """The program a command starts with. A name with a folder in it is looked for from the project;
-    one without only in the folders of PATH, never in the current or the project folder."""
-    if name.rstrip(" .") != name:  # Windows drops these, which would hide what kind of file it is
-        raise StoreError(f"Not a program name: '{name}'")
-    if os.path.dirname(name):
-        folders = [project]
-    else:
-        folders = [Path(each) for each in os.environ.get("PATH", "").split(os.pathsep)
-                   if each and Path(each).is_absolute()]
-    if os.name != "nt":
-        endings = [""]
-    elif Path(name).suffix.lower() in PROGRAM_TYPES:
-        endings = [""]
-    else:
-        endings = list(PROGRAM_TYPES)
-    for folder in folders:
-        for ending in endings:
-            path = folder / (name + ending)
-            if path.is_file():
-                return path
-    raise StoreError(f"Cannot find the program '{name}' of {SCREENS_FILE}. It must be a .exe, .com, "
-                     ".bat or .cmd, on PATH or given with its folder.")
-
-
-def command_line(program: Path, arguments: list[str]) -> list[str] | str:
-    """What Popen is given. A batch file is run by cmd.exe, which reads its line its own way, so
-    characters that mean something to it are refused and every part is quoted."""
-    if program.suffix.lower() not in (".bat", ".cmd"):
-        return [str(program), *arguments]
-    parts = [str(program), *arguments]
-    for part in parts:
-        if CMD_UNSAFE & set(part):
-            found = "".join(sorted(CMD_UNSAFE & set(part))).strip()
-            raise StoreError(f"Not run: {program.name} is a batch file, and Windows would take "
-                             f"{found or 'a line break'} in this as part of a command: {part}")
-    # A backslash before the closing quote would be read by the program as part of it.
-    quoted = " ".join(f'"{part}{chr(92) * (len(part) - len(part.rstrip(chr(92))))}"' for part in parts)
-    shell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
-    # /d: no AutoRun. /v:off: ! stays itself. /s: only the outer quotes are taken off.
-    return f'"{shell}" /d /s /v:off /c "{quoted}"'
-
-
-def check_picture(path: Path) -> None:
-    """Raises unless the file is a whole PNG."""
-    with open(path, "rb") as file:
-        data = file.read(MAX_BYTES + 1)
-    if len(data) > MAX_BYTES:
-        raise StoreError("The picture is larger than 32 MB")
-    image_size(data)
-    if image_kind(data) != "png" or b"IEND" not in data[-64:]:
-        raise StoreError("Not a whole PNG picture")
-
-
-def _render_command(names: list[str], folder: Path, project: Path, config: dict, size: str,
-                    started) -> list[tuple[str, Path]]:
-    """Runs the project's command once for each screen, one after the other."""
-    program = find_program(config["command"][0].replace("{project}", str(project)), project)
-    width, height = size.split("x")
-    log, shots = folder / "render.log", []
-    # Or a batch file's bare "node" would be looked for in the project folder first.
-    env = dict(os.environ, NoDefaultCurrentDirectoryInExePath="1")
-    for number, name in enumerate(names):
-        out = folder / f"{number}.png"  # not the screen's name, which Windows might not take
-        values = {"name": name, "out": str(out), "width": width, "height": height,
-                  "project": str(project)}
-        arguments = [PLACEHOLDER.sub(lambda found: values[found[1]], part)
-                     for part in config["command"][1:]]
-        code = _run(command_line(program, arguments), log, config["seconds"], started,
-                    f"The command took more than {config['seconds']} seconds for '{name}'",
-                    f"Cannot start {program}: {{}}", project, env)
-        if code:
-            raise _failed(f"The command for '{name}' ended with {code}", log)
-        try:
-            check_picture(out)
-        except (OSError, StoreError) as problem:
-            why = "did not write it" if isinstance(problem, OSError) else str(problem)
-            raise _failed(f"No picture of '{name}': the command {why}", log) from None
-        shots.append((name, out))
-    return shots
-
-
-def render(names: list[str], folder: Path, project: Path, godot: str, started=None,
-           size: str = SHOT_SIZES[0], approved: list[str] | None = None) -> list[tuple[str, Path]]:
-    """Draws the screens into a folder outside the project: with the command of its
-    companion-screens.json, which must be the `approved` one, else in Godot, which needs a window.
-
-    `started` is given each process, so that the caller can kill it.
-    """
-    config = project_config(project)
-    names = check_screens(names, project)
-    size = check_size(size)
-    folder = Path(folder).resolve()
-    if config:
-        if approved != config["command"]:
-            raise not_approved(project)
-        if folder.is_relative_to(Path(project).resolve()):
-            raise StoreError("The folder for temporary files is inside the project, so nothing was run")
-        return _render_command(names, folder, Path(project), config, size, started)
-    window = [] if size == SHOT_SIZES[0] else ["--window", size]
-    command = [godot, "--path", str(project), "-s", "tools/screenshots.gd",
-               "--", "--full", "--out", str(folder / "sheet.png"), *window, *names]
-    log = folder / "render.log"
-    code = _run(command, log, RENDER_SECONDS, started, f"Godot took more than {RENDER_SECONDS} seconds",
-                f"Cannot start Godot ({godot}): {{}}\nChoose the Godot program in Settings, or run: "
-                f"{COMMAND} settings --godot PATH")
-    shots = [(name, folder / f"sheet_{name}.png") for name in names]
-    if code or not all(path.is_file() for _, path in shots):
-        raise _failed(f"Godot exited with {code} without all the pictures", log)
-    return shots
-
-
 def _layer(number: int, name: str, image: str | None) -> dict:
     return {"id": f"l{number}", "name": name, "visible": True, "locked": image is not None,
             "opacity": 1, "image": image, "objects": []}
@@ -641,13 +296,13 @@ def _page(number: int, name: str, size: tuple[int, int], image: str | None) -> d
 
 
 def _check_pages(pages: object) -> None:
-    """The outer shape only: the objects belong to the page."""
+    """The outer shape, and every picture named: the rest of an object belongs to the page."""
     def need(good: bool, what: str) -> None:
         if not good:
             raise StoreError(f"Bad {what}")
 
-    def positive(value: object) -> bool:
-        return type(value) in (int, float) and value > 0
+    def side(value: object) -> bool:
+        return type(value) in (int, float) and 0 < value <= MOST_SIDE
 
     need(isinstance(pages, list), "pages")
     for page in pages:
@@ -656,7 +311,7 @@ def _check_pages(pages: object) -> None:
         if page.get("capture") is not None:
             check_id(page["capture"])
         need(isinstance(page.get("name"), str), "page name")
-        need(positive(page.get("width")) and positive(page.get("height")), "page size")
+        need(side(page.get("width")) and side(page.get("height")), "page size")
         need(isinstance(page.get("layers"), list), "layers")
         if "note" in page:
             check_note(page["note"])
@@ -674,6 +329,400 @@ def _check_pages(pages: object) -> None:
             need(isinstance(layer.get("objects"), list), "layer objects")
             if layer.get("image") is not None:
                 check_image_name(layer["image"])
+            for each in layer["objects"]:
+                need(isinstance(each, dict), "object")
+                if each.get("type") == "image":
+                    check_image_name(each.get("image"))
+
+
+def _check_sketch(sketch: object) -> None:
+    """A whole sketch.json, such as one from a file a stranger made."""
+    def need(good: bool, what: str) -> None:
+        if not good:
+            raise StoreError(f"Bad {what}")
+
+    need(isinstance(sketch, dict), "sketch")
+    check_id(sketch.get("id"))
+    for key in ("title", "created", "updated", "notes"):
+        need(isinstance(sketch.get(key), str), f"'{key}'")
+    need(type(sketch.get("revision")) is int and sketch["revision"] >= 0, "'revision'")
+    ask = sketch.get("ask")
+    need(ask is None or (isinstance(ask, dict) and isinstance(ask.get("question"), str)
+                         and isinstance(ask.get("choices"), list)
+                         and all(isinstance(each, str) for each in ask["choices"])
+                         and isinstance(ask.get("answered"), bool)), "'ask'")
+    captures = sketch.get("captures", [])
+    need(isinstance(captures, list), "'captures'")
+    for each in captures:
+        need(isinstance(each, dict) and isinstance(each.get("text"), str), "capture request")
+        check_id(each.get("id"))
+    _check_pages(sketch.get("pages"))
+
+
+def _number(value: object, low: float, high: float) -> bool:
+    return type(value) in (int, float) and low <= value <= high  # False for NaN and Infinity too
+
+
+def _repair_object(found: dict) -> dict | None:
+    """The object with only what the page writes for its type, or None if it cannot be drawn."""
+    kind = found.get("type")
+    good: dict = {"type": kind}
+    if isinstance(found.get("id"), str) and 0 < len(found["id"]) <= 80:
+        good["id"] = found["id"]
+
+    def take(key: str, low: float = -MOST_COORDINATE, high: float = MOST_COORDINATE) -> bool:
+        value = found.get(key)
+        if type(value) not in (int, float) or value != value:
+            return False
+        good[key] = min(max(value, low), high)
+        return True
+
+    def points(least: int) -> bool:
+        listed = found.get("points")
+        kept = []
+        for point in listed if isinstance(listed, list) else []:
+            if (isinstance(point, list) and len(point) in (2, 3)
+                    and all(_number(each, -MOST_COORDINATE, MOST_COORDINATE) for each in point[:2])):
+                pressure = point[2] if len(point) == 3 and _number(point[2], 0, 1) else 0.5
+                kept.append([point[0], point[1], pressure])
+        good["points"] = kept
+        return len(kept) >= least
+
+    def color() -> None:
+        value = found.get("color")
+        good["color"] = value if isinstance(value, str) and COLOR.fullmatch(value) else DEFAULT_COLOR
+
+    def size(low: float) -> bool:
+        return take("size", low, MOST_OBJECT_SIZE)
+
+    if kind == "erase":
+        rect = found.get("rect")
+        if rect is not None:
+            if not (isinstance(rect, list) and len(rect) == 4
+                    and all(_number(each, -MOST_COORDINATE, MOST_COORDINATE) for each in rect)):
+                return None
+            good["rect"] = rect
+        return good if size(0) and points(0 if rect else 1) else None
+    if kind == "image":
+        good["image"] = found.get("image")  # its name is checked with the outer shape
+        whole = take("x") and take("y") and take("width", 1, MOST_COORDINATE) and take("height", 1, MOST_COORDINATE)
+        return good if whole else None
+    color()
+    if kind in ("pen", "highlight"):
+        return good if size(0.5) and points(1) else None
+    if kind in ("line", "arrow", "box", "ellipse"):
+        if not (size(0.5) and all([take(key) for key in ("x1", "y1", "x2", "y2")])):
+            return None
+        if kind in ("box", "ellipse"):
+            if isinstance(found.get("fill"), str) and COLOR.fullmatch(found["fill"]):
+                good["fill"] = found["fill"]
+                if found.get("outline") is False:
+                    good["outline"] = False
+        return good
+    if kind == "text":
+        text = found.get("text")
+        if not (isinstance(text, str) and size(1) and take("x") and take("y")):
+            return None
+        good["text"] = text[:MOST_TEXT]
+        return good
+    if kind == "pin":
+        if not (size(4) and take("x") and take("y") and take("number", 0, MOST_COORDINATE)):
+            return None
+        good["number"] = int(good["number"])
+        if "x2" in found or "y2" in found:
+            if not (take("x2") and take("y2")):
+                good.pop("x2", None)
+        return good
+    return None
+
+
+def repair_objects(pages: list[dict]) -> int:
+    """Repairs or drops, in place, what is wrong in the objects and layers of a sketch from a file.
+    Answers how many were. Fields the page never writes are left out without counting."""
+    wrong = 0
+    for page in pages:
+        for layer in page["layers"]:
+            if not 0 <= layer["opacity"] <= 1:
+                layer["opacity"] = min(max(layer["opacity"], 0), 1)
+                wrong += 1
+            kept = []
+            for found in layer["objects"]:
+                good = _repair_object(found)
+                if good is None:
+                    wrong += 1
+                    continue
+                if "id" not in good:
+                    good["id"] = f"o{secrets.token_hex(4)}"
+                wrong += any(key not in good or good[key] != found[key] for key in found if key in
+                             ("color", "size", "fill", "points", "x", "y", "x1", "y1", "x2", "y2",
+                              "width", "height", "text", "number", "rect"))
+                kept.append(good)
+            layer["objects"] = kept
+    return wrong
+
+
+def _request(sketch: dict) -> str | None:
+    """Tells one question and set of capture requests from another; None if there is neither."""
+    ask, captures = sketch.get("ask"), sketch.get("captures") or []
+    if not ask and not captures:
+        return None
+    return _stamp(json.dumps([ask and [ask["question"], ask["choices"]],
+                              [each["text"] for each in captures]]).encode("ascii"))
+
+
+def _references(pages: list[dict]) -> list[str]:
+    """The pictures the pages use, without repeats."""
+    found = []
+    for page in pages:
+        for layer in page["layers"]:
+            found.append(layer.get("image"))
+            found += [each["image"] for each in layer["objects"] if each.get("type") == "image"]
+    return list(dict.fromkeys(name for name in found if name is not None))
+
+
+def picture_name(data: bytes) -> str:
+    return f"{hashlib.sha256(data).hexdigest()[:16]}.{image_kind(data)}"
+
+
+def _stamp(document: bytes) -> str:
+    """Tells one saved state of a sketch from any other, however it came about."""
+    return hashlib.sha256(document).hexdigest()[:16]
+
+
+@contextlib.contextmanager
+def _archive(path: Path):
+    """The zip of a .sketch file, once its names and sizes are within the limits. BadSketch for
+    anything wrong with it, here or while it is read; OSError if it cannot be got at."""
+    def need(good: bool, why: str) -> None:
+        if not good:
+            raise BadSketch(path, why)
+
+    try:
+        with open(path, "rb") as file:
+            size = file.seek(0, os.SEEK_END)
+            need(size <= MOST_FILE_BYTES, "it is too large")
+            # Looked at before zipfile reads the list of entries into memory.
+            file.seek(max(0, size - 65557))
+            tail = file.read()
+            at = tail.rfind(b"PK\x05\x06")
+            need(at >= 0 and len(tail) - at >= 22, "it is not a whole zip")
+            entries, directory = struct.unpack("<HI", tail[at + 10:at + 16])
+            need(entries <= MOST_ENTRIES and directory <= MOST_DIRECTORY_BYTES
+                 and not (at >= 20 and tail[at - 20:at - 16] == b"PK\x06\x07"), "it holds too much")
+            file.seek(0)
+            with zipfile.ZipFile(file) as archive:
+                found = archive.infolist()
+                need(len(found) <= MOST_ENTRIES, "it holds too much")
+                names, total = set(), 0
+                for entry in found:
+                    name = entry.orig_filename
+                    need(bool(ENTRY.fullmatch(name)) and name not in names,
+                         "it holds something a sketch does not")
+                    need(not entry.flag_bits & 1
+                         and entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
+                         "it is packed in an unknown way")
+                    most = MOST_DOCUMENT_BYTES if name == DOCUMENT else MAX_BYTES
+                    need(entry.file_size <= most, "something in it is too large")
+                    names.add(name)
+                    total += entry.file_size
+                need(total <= MOST_UNPACKED_BYTES, "it holds too much")
+                need(DOCUMENT in names, f"it has no {DOCUMENT}")
+                yield archive
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, KeyError, ValueError,
+            RecursionError, OverflowError, struct.error) as problem:
+        raise BadSketch(path, str(problem) or type(problem).__name__) from None
+
+
+def _entry(archive: zipfile.ZipFile, name: str) -> bytes:
+    most = MOST_DOCUMENT_BYTES if name == DOCUMENT else MAX_BYTES
+    with archive.open(name) as entry:
+        data = entry.read(most + 1)  # not by what the zip says its size is
+    if len(data) > most:
+        raise ValueError("something in it is too large")
+    return data
+
+
+def _document(path: Path, archive: zipfile.ZipFile) -> tuple[dict, str]:
+    def refuse(constant: str):
+        raise ValueError(constant)
+
+    def finite(text: str) -> float:
+        value = float(text)
+        return value if abs(value) != float("inf") else refuse(text)
+
+    data = _entry(archive, DOCUMENT)
+    sketch = json.loads(data.decode("utf-8"), parse_constant=refuse, parse_float=finite)
+    try:
+        _check_sketch(sketch)
+    except StoreError as problem:
+        raise BadSketch(path, str(problem)) from None
+    return sketch, _stamp(data)
+
+
+def _check_picture(name: str, data: bytes) -> None:
+    """By its first bytes, its size and, as its name is taken from them, all its bytes."""
+    if picture_name(data) != name:
+        raise StoreError(f"The picture {name} is not what its name says")
+    width, height = image_size(data)
+    if width > MOST_SIDE or height > MOST_SIDE or width * height > MOST_PIXELS:
+        raise StoreError(f"The picture {name} is too large")
+
+
+def read_file(path: Path) -> tuple[dict, str, dict[str, bytes]]:
+    """A whole .sketch file, checked: sketch.json, its stamp and the pictures it uses."""
+    with _archive(path) as archive:
+        sketch, stamp = _document(path, archive)
+        pictures = {}
+        for name in _references(sketch["pages"]):
+            pictures[name] = _entry(archive, f"images/{name}")
+            try:
+                _check_picture(name, pictures[name])
+            except StoreError as problem:
+                raise BadSketch(path, str(problem)) from None
+    return sketch, stamp, pictures
+
+
+def write_file(path: Path, sketch: dict, pictures: dict[str, bytes], new: bool = False,
+               moved_from: Path | None = None) -> str:
+    """Writes a .sketch file beside where it goes, reads it back, then puts it there in one step.
+    `new` never takes the place of a file. `moved_from` is the name the sketch has until now. A
+    failure leaves what was there as it was. Answers the stamp."""
+    # Compact and not escaped, so that it is no larger than the request it came in. A stray half of a
+    # character from a browser is written as the escape that JSON has for it.
+    document = json.dumps(sketch, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+    if (len(document) > MOST_DOCUMENT_BYTES or len(pictures) + 1 > MOST_ENTRIES
+            or len(document) + sum(map(len, pictures.values())) > MOST_UNPACKED_BYTES):
+        raise StoreError(TOO_LARGE, 413)
+    temporary = path.with_name(f".sketch-{secrets.token_hex(4)}.tmp")
+    try:
+        with open(temporary, "xb") as file:
+            with zipfile.ZipFile(file, "w") as archive:
+                archive.writestr(DOCUMENT, document, compress_type=zipfile.ZIP_DEFLATED)
+                for name, data in pictures.items():
+                    archive.writestr(f"images/{name}", data, compress_type=zipfile.ZIP_STORED)
+            file.flush()
+            os.fsync(file.fileno())
+        try:
+            _, stamp, written = read_file(temporary)
+        except BadSketch as problem:
+            raise StoreError(f"Not saved, as what was written does not read back. {problem}", 500) from None
+        if stamp != _stamp(document) or written != pictures:
+            raise StoreError("Not saved, as what was written does not read back", 500)
+        renamed = moved_from is not None and moved_from.name != path.name
+        if renamed:
+            _retry(lambda: os.rename(moved_from, path))
+        try:
+            if new:
+                if os.name != "nt" and os.path.lexists(path):
+                    raise FileExistsError(path)
+                _retry(lambda: os.rename(temporary, path))
+            else:
+                _retry(lambda: os.replace(temporary, path))
+        except OSError:
+            if renamed:
+                _retry(lambda: os.rename(path, moved_from))
+            raise
+    finally:
+        temporary.unlink(missing_ok=True)
+    return stamp
+
+
+def _units(text: str) -> int:
+    """How long Windows counts it to be: in UTF-16 units."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def file_stem(title: str, folder: Path) -> str:
+    """The name, without .sketch, that a file in the folder gets for this title."""
+    text = "".join("-" if c in REFUSED or c in BIDI or unicodedata.category(c) in ("Cc", "Cs") else c
+                   for c in " ".join(title.split())).rstrip(". ")
+    room = max(8, MOST_PATH - _units(str(folder)) - len("\\ (999)" + SUFFIX))
+    text = text[:NAME_CHARS]
+    while _units(text) > room:
+        text = text[:-1]
+    text = text.strip().rstrip(". ")
+    if text.split(".")[0].rstrip().upper() in RESERVED:
+        text = "_" + text
+    return text or UNTITLED
+
+
+def free_path(folder: Path, title: str, own: Path | None = None) -> Path:
+    """Where a sketch with this title goes: "(2)" and so on if another file has the name."""
+    stem, number = file_stem(title, folder), 1
+    while True:
+        path = folder / f"{stem if number == 1 else f'{stem} ({number})'}{SUFFIX}"
+        if not os.path.lexists(path) or (own and os.path.exists(path) and os.path.samefile(path, own)):
+            return path
+        number += 1
+
+
+def _same(one: Path, other: Path) -> bool:
+    try:
+        return os.path.samefile(one, other)
+    except OSError:
+        return os.path.normcase(one) == os.path.normcase(other)
+
+
+def file_identity(path: Path) -> str | None:
+    """Volume and file index, which stay with a file through a rename. None where they do not tell
+    one file from another for sure: a network drive, FAT and the like, or an index of 0."""
+    try:
+        if os.name == "nt":
+            kernel32 = ctypes.windll.kernel32
+            volume = ctypes.create_unicode_buffer(32768)
+            system = ctypes.create_unicode_buffer(64)
+            if not (kernel32.GetVolumePathNameW(str(path), volume, len(volume))
+                    and kernel32.GetDriveTypeW(volume.value) in (2, 3)  # removable or fixed
+                    and kernel32.GetVolumeInformationW(volume.value, None, 0, None, None, None,
+                                                       system, len(system))
+                    and system.value in ("NTFS", "ReFS")):
+                return None
+        found = os.stat(path)
+    except OSError:
+        return None
+    return f"{found.st_dev}-{found.st_ino}" if found.st_ino else None
+
+
+def _place(path: Path) -> str:
+    """What the page holds to know the file it opened: its path, hashed, and its identity."""
+    name = os.path.normcase(str(path)).encode("utf-8", "surrogatepass")
+    return f"{hashlib.sha1(name).hexdigest()[:12]}/{file_identity(path) or ''}"
+
+
+def _same_place(one: str, other: str) -> bool:
+    """The same path, or the same file under another name."""
+    (path, identity), (path2, identity2) = one.partition("/")[::2], other.partition("/")[::2]
+    return path == path2 or bool(identity) and identity == identity2
+
+
+def unwritable(path: Path) -> str | None:
+    """Why the file cannot be replaced, or None. Makes and changes nothing."""
+    checks = ((path, 0x2, "the file is read-only"),  # FILE_WRITE_DATA, and FILE_ADD_FILE for the folder
+              (path.parent, 0x2, "its folder cannot be written"))
+    if os.name != "nt":
+        return next((why for each, _, why in checks if not os.access(each, os.W_OK)), None)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    for each, access, why in checks:
+        handle = kernel32.CreateFileW(str(each), access, 7, None, 3, 0x02000000, None)  # open existing
+        if handle == ctypes.c_void_p(-1).value:
+            if ctypes.get_last_error() in (5, 19):  # refused, or write protected; not merely in use
+                return why
+        else:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    return None
+
+
+def _born(path: Path) -> tuple:
+    """Sorts an original before its copies, as a copy is a newer file."""
+    found = path.stat()
+    return getattr(found, "st_birthtime", found.st_ctime), len(path.name), path.name
+
+
+def _why(problem: OSError) -> str:
+    if isinstance(problem, PermissionError):
+        return f"the file is read-only or in use ({problem.strerror or problem})"
+    return str(problem.strerror or problem)
 
 
 def is_link(path: Path) -> bool:
@@ -724,7 +773,7 @@ def _no_recycle(paths: list[Path]) -> str | None:
     size = 0
     for top in paths:
         for path in _contents(top):
-            if len(str(path)) >= 260:
+            if _units(str(path)) >= 260:
                 return f"this path is too long for it: {path}"
             if not is_link(path) and path.is_file():
                 size += path.stat().st_size
@@ -854,6 +903,9 @@ class Store:
         self.root = self.given.resolve()
         # Between the server's threads; other processes rely on files being moved into place.
         self.lock = threading.RLock()
+        self.unsaid: dict = {}  # conversion failures that could not even be written down
+        self.unnoted: dict = {}  # records that known.json could not be given
+        self.progress: dict | None = None  # {"done", "total"} while this process converts
         self.restore_probes()
 
     @property
@@ -904,70 +956,8 @@ class Store:
 
     def app_ports(self) -> list[int]:
         """The ports a window has written its state for."""
-        return _app_ports(self.root)
-
-    def settings(self) -> dict:
-        found = _read_object(self.root / "settings.json")
-        return {key: found[key] if isinstance(found.get(key), str) else None for key in SETTINGS}
-
-    def set_settings(self, changes: dict) -> dict:
-        """Changes the given settings, once every one of them is usable."""
-        if not changes.keys() <= set(SETTINGS):
-            raise StoreError("The settings are 'project' and 'godot'")
-        with self.lock:
-            settings = self.settings()
-            for key, value in changes.items():
-                if value is not None and not isinstance(value, str):
-                    raise StoreError(f"'{key}' must be a path or null")
-                value = (value or "").strip().strip('"') or None
-                if value is not None:
-                    if not Path(value).is_absolute():
-                        raise StoreError(f"Give the full path, not '{value}'")
-                    value = str((check_project if key == "project" else check_godot)(value))
-                settings[key] = value
-            self.root.mkdir(parents=True, exist_ok=True)
-            _write_json(self.root / "settings.json", settings)
-        return settings
-
-    def approvals(self) -> dict:
-        """The commands the person said may run, by project folder. Only the window adds to them."""
-        return _read_object(self.root / "approvals.json")
-
-    def approved(self, project: Path) -> list[str] | None:
-        return self.approvals().get(os.path.normcase(str(project)))
-
-    def approval_needed(self, project: Path) -> dict | None:
-        """{"project", "command"} to show the person, if the project's command may not run yet."""
-        config = project_config(project)
-        if not config or self.approved(project) == config["command"]:
-            return None
-        return {"project": str(project), "command": config["command"]}
-
-    def approve(self, project: str, command: list) -> None:
-        """Records the person's yes to this command for this folder. For the window's bridge only:
-        no route and no command calls this. Refused if the file says something else by now."""
-        folder = check_project(project)
-        config = project_config(folder)
-        if not config or config["command"] != command:
-            raise StoreError(f"{SCREENS_FILE} has changed since it was shown, so nothing was "
-                             "approved. Try again.", 409)
-        with self.lock:
-            found = self.approvals()
-            found[os.path.normcase(str(folder))] = config["command"]
-            self.root.mkdir(parents=True, exist_ok=True)
-            _write_json(self.root / "approvals.json", found)
-
-    def project(self, given: str | None = None) -> Path:
-        """The project to draw screens from: the one given, else the setting."""
-        value = given or self.settings()["project"]
-        if not value:
-            raise StoreError(NO_PROJECT, 409)
-        return check_project(value)
-
-    def godot(self) -> str:
-        """The setting, else the GODOT variable, else `godot` on PATH."""
-        return (self.settings()["godot"] or os.environ.get("GODOT")
-                or shutil.which("godot") or "godot")
+        found = (re.fullmatch(r"app-(\d{1,5})\.json", path.name) for path in self.root.glob("app-*.json"))
+        return sorted(int(match.group(1)) for match in found if match)
 
     def remove_data(self) -> tuple[list[str], list[str]]:
         """Recycles what the program made in the data folder, then removes the folder if that left
@@ -992,7 +982,7 @@ class Store:
                 or (OWN_FILES.fullmatch(path.name) is not None and path.is_file()))
             (own if made else left).append(path)
         if own:
-            own.sort(key=lambda path: path.name != "sketches")  # if one is refused, the rest stay
+            own.sort(key=lambda path: path.name.lower() != OLD_SKETCHES)  # if one is refused, the rest stay
             recycle(own)
         if not left:
             folder.rmdir()
@@ -1011,18 +1001,194 @@ class Store:
             except OSError:
                 pass  # logging must never stop the program
 
-    def folder(self, sketch_id: str) -> Path:
-        return self.root / "sketches" / check_id(sketch_id)
+    # ---- sketch files
+
+    @property
+    def sketch_folder(self) -> Path:
+        return self.root / SKETCHES
+
+    def _records(self) -> dict[str, dict]:
+        """known.json: {"<id>": {"path", "file", "holds", "request"}}. OSError if it cannot be read
+        just now, and then it must not be written."""
+        try:
+            data = _retry((self.root / "known.json").read_bytes)
+        except FileNotFoundError:
+            return {}
+        try:
+            found = json.loads(data.decode("utf-8"))
+        except (ValueError, RecursionError):
+            return {}  # damaged from outside, as it is written in one step
+        return {key: value for key, value in (found.items() if isinstance(found, dict) else [])
+                if ID.fullmatch(key) and isinstance(value, dict) and isinstance(value.get("path"), str)}
+
+    def _all_records(self) -> dict[str, dict]:
+        try:
+            return {**self._records(), **self.unnoted}
+        except OSError:
+            return dict(self.unnoted)
+
+    def _record(self, sketch_id: str) -> dict | None:
+        if sketch_id in self.unnoted:
+            return self.unnoted[sketch_id]
+        try:
+            return self._records().get(sketch_id)
+        except OSError as problem:
+            raise StoreError(f"{self.root / 'known.json'} cannot be read just now: {_why(problem)}",
+                             503) from None
+
+    def known(self) -> dict[str, Path]:
+        """Where each sketch was last seen, by ID: how a file from another folder is found again,
+        and how a copy is told from its original."""
+        return {key: Path(value["path"]) for key, value in self._all_records().items()}
+
+    def remember(self, sketch_id: str, path: Path, holds: str | None = None,
+                 request: str | None = None) -> None:
+        """Notes where a sketch is and which file that is. `holds` is the ID inside a copy that could
+        not be given the one it is known by; `request`, that this computer asked that question. It
+        never fails a save: what cannot be written is kept while the program runs."""
+        with self.lock:
+            old = self.unnoted.get(sketch_id) or {}
+            changes = {"path": str(path), "file": file_identity(path), "holds": holds}
+            if request:
+                changes["request"] = request
+            record = {**old, **changes}
+            try:
+                self.root.mkdir(parents=True, exist_ok=True)
+                with self._only_one("known.lock"):  # other processes read, add and write too
+                    found = self._records()
+                    record = {**found.get(sketch_id, {}), **old, **changes}
+                    record = {key: value for key, value in record.items() if value is not None}
+                    if found.get(sketch_id) != record:
+                        found[sketch_id] = record
+                        _write_json(self.root / "known.json", found)
+                self.unnoted.pop(sketch_id, None)
+            except OSError:
+                self.unnoted[sketch_id] = {key: value for key, value in record.items() if value is not None}
+
+    def peek(self, path: Path) -> tuple[dict, str] | None:
+        """sketch.json and its stamp, without the pictures; None for a file that is not readable."""
+        try:
+            with _archive(path) as archive:
+                return _document(path, archive)
+        except (OSError, StoreError):
+            return None
+
+    def _id_of(self, path: Path) -> str | None:
+        found = self.peek(path)
+        return found[0]["id"] if found else None
+
+    def _files(self, folder: Path) -> list[Path]:
+        return [path for path in folder.glob("*" + SUFFIX) if path.is_file()]
+
+    def find(self, sketch_id: str) -> Path:
+        """The file of a sketch, even after a rename in Explorer. 404 if there never was one, 410
+        if it has been moved, deleted or replaced. A copy is never taken for a file that is gone:
+        only the very same file, by volume and file index, is."""
+        check_id(sketch_id)
+        record = self._record(sketch_id)
+        known, wrong = Path(record["path"]) if record else None, None
+        holds = record.get("holds") if record else None
+        inner = holds or sketch_id
+        if known and known.is_file():
+            try:
+                with _archive(known) as archive:
+                    if _document(known, archive)[0]["id"] == inner:
+                        self.remember(sketch_id, known, holds)
+                        return known
+                wrong = f"The file of this sketch now holds another one:\n{known}"
+            except BadSketch as problem:
+                wrong = str(problem)
+            except OSError as problem:
+                raise StoreError(f"{known} cannot be read just now: {_why(problem)}", 503) from None
+        if known:
+            same = record.get("file")
+            folders = dict.fromkeys([known.parent, self.sketch_folder])
+            matches = [path for folder in folders for path in self._files(folder)
+                       if same and file_identity(path) == same and self._id_of(path) == inner]
+        else:  # never seen: whichever file in Sketches has the ID
+            matches = [path for path in self._files(self.sketch_folder) if self._id_of(path) == sketch_id]
+        if matches:
+            best = min(matches, key=_born)
+            self.remember(sketch_id, best, holds)
+            return best
+        if wrong:
+            raise StoreError(wrong, 410)
+        if known:
+            raise StoreError(f"The file of this sketch was moved or deleted:\n{known}", 410)
+        raise StoreError("No such sketch", 404)
+
+    def expect(self, sketch_id: str) -> None:
+        """load(), for a command that opens a sketch: one that is still to be converted passes."""
+        check_id(sketch_id)
+        if not any(folder.name == sketch_id for folder in self.old_folders()):
+            self.load(sketch_id)
 
     def load(self, sketch_id: str) -> dict:
-        try:
-            return _read_json(self.folder(sketch_id) / "sketch.json")
-        except FileNotFoundError:
-            raise StoreError("No such sketch", 404) from None
+        """sketch.json as the page sees it: titled by its file name, with its stamp, `at` (which file
+        it is), why it cannot be written (`readonly`) and what had to be repaired."""
+        path = self.find(sketch_id)
+        with _archive(path) as archive:
+            sketch, stamp = _document(path, archive)
+        wrong = repair_objects(sketch["pages"])
+        repaired = (f"Parts of this sketch file were not as the program writes them. {wrong} "
+                    f"{'was' if wrong == 1 else 'were'} repaired or left out.") if wrong else None
+        return {**sketch, "id": sketch_id, "title": path.stem, "stamp": stamp, "at": _place(path),
+                "readonly": unwritable(path), "repaired": repaired}
+
+    def state(self, sketch_id: str) -> dict:
+        """Whether the file is still as it was, and under which name."""
+        sketch = self.load(sketch_id)
+        return {key: sketch[key] for key in ("title", "stamp", "at")}
+
+    def open_file(self, path: Path | str) -> str:
+        """Takes a .sketch file from any folder and answers its ID. A copy of a sketch that is
+        still there gets an ID of its own: written into it, or where it cannot be written, only
+        noted here."""
+        path = Path(os.path.abspath(path))
+        if path.suffix.lower() != SUFFIX:
+            raise StoreError(f"Not a {SUFFIX} file: {path}")
+        with self.lock:
+            try:
+                sketch, _, pictures = read_file(path)
+            except OSError as problem:
+                raise StoreError(f"{path} cannot be opened: {_why(problem)}") from None
+            sketch_id = sketch["id"]
+            records = self._all_records()
+            for key, record in records.items():
+                if record.get("holds") == sketch_id and _same(Path(record["path"]), path):
+                    self.remember(key, path, sketch_id)
+                    return key
+            owner = Path(records[sketch_id]["path"]) if sketch_id in records else None
+            if not (owner and _same(owner, path)):
+                others = [each for each in dict.fromkeys([*([owner] if owner else []),
+                                                          *self._files(self.sketch_folder)])
+                          if not _same(each, path) and each.is_file() and self._id_of(each) == sketch_id]
+                owned = owner and any(_same(owner, each) for each in others)
+                if others and (owned or min([*others, path], key=_born) != path):
+                    inner, sketch_id = sketch_id, self._new_id()
+                    holds = inner
+                    if not unwritable(path):
+                        try:
+                            write_file(path, {**sketch, "id": sketch_id}, pictures)
+                            holds = None
+                        except (OSError, StoreError):
+                            pass  # it can still be looked at
+                    self.remember(sketch_id, path, holds)
+                    return sketch_id
+            self.remember(sketch_id, path)
+        return sketch_id
+
+    @staticmethod
+    def _new_id() -> str:
+        return time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
+
+    def reserve(self) -> dict:
+        """An ID for a new sketch. No file is made until there is a page or a note to save."""
+        return {"id": self._new_id(), "revision": 0}
 
     def create(self, title: str, ask: dict | None = None,
                pictures: list[tuple] | None = None, captures: list[str] | None = None) -> dict:
-        """A new sketch with one page per (name, picture) or (name, picture, note).
+        """A new sketch file with one page per (name, picture) or (name, picture, note).
         None for pictures means no pages. `captures` are what an AI asks the person to capture."""
         if not isinstance(title, str):
             raise StoreError("'title' must be text")
@@ -1032,9 +1198,12 @@ class Store:
         sizes = [image_size(data) for _, data, *_ in pictures or []]
         notes = [check_note(note[0]) if note and note[0] is not None else None
                  for _, _, *note in pictures or []]
-        sketch_id = time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
-        self.folder(sketch_id).mkdir(parents=True)
-        pages = [_page(i + 1, name, sizes[i], self._put_image(sketch_id, data))
+        used = {}
+        for _, data, *_ in pictures or []:
+            if len(data) > MAX_BYTES:
+                raise StoreError("The picture is larger than 32 MB")
+            used[picture_name(data)] = data
+        pages = [_page(i + 1, name, sizes[i], picture_name(data))
                  for i, (name, data, *_) in enumerate(pictures or [])]
         for page, note in zip(pages, notes):
             if note is not None:
@@ -1042,52 +1211,196 @@ class Store:
         if pictures == []:
             pages = [_page(1, "Page 1", BLANK_SIZE, None)]
         stamp = now()
-        sketch = {"id": sketch_id, "title": title.strip() or "Untitled", "created": stamp,
+        sketch = {"id": self._new_id(), "title": title.strip() or UNTITLED, "created": stamp,
                   "updated": stamp, "revision": 1, "notes": "", "ask": ask, "pages": pages}
         if asked:
             sketch["captures"] = [{"id": f"c{i + 1}", "text": text} for i, text in enumerate(asked)]
-        _write_json(self.folder(sketch_id) / "sketch.json", sketch)
-        return sketch
+        self.sketch_folder.mkdir(parents=True, exist_ok=True)
+        path = self._add_file(sketch, used, _request(sketch))
+        return {**sketch, "title": path.stem}
+
+    def _add_file(self, sketch: dict, pictures: dict[str, bytes], request: str | None = None) -> Path:
+        """A new file for the sketch in Sketches, named by its title."""
+        while True:
+            path = free_path(self.sketch_folder, sketch["title"])
+            try:
+                write_file(path, {**sketch, "title": path.stem}, pictures, new=True)
+            except FileExistsError:
+                continue  # made just now by someone else
+            self.remember(sketch["id"], path, request=request)
+            return path
+
+    def _unsaved(self, sketch_id: str) -> Path:
+        """Where pictures that are in no file wait: new ones, and ones a save took out, which undo
+        can bring back."""
+        return self.root / UNSAVED / check_id(sketch_id)
+
+    def _keep(self, sketch_id: str, name: str, data: bytes) -> None:
+        folder = self._unsaved(sketch_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        _write(folder / name, data)
+
+    def add_image(self, sketch_id: str, data: bytes) -> str:
+        if len(data) > MAX_BYTES:
+            raise StoreError("The picture is larger than 32 MB")
+        name = picture_name(data)
+        try:
+            with self.lock:
+                self._keep(sketch_id, name, data)
+        except OSError as problem:
+            raise StoreError(f"A picture could not be saved: {_why(problem)}", 507) from None
+        return name
+
+    def _waiting(self, sketch_id: str, name: str) -> bytes | None:
+        """A picture from Unsaved, if it is there and still is what its name says."""
+        try:
+            data = (self._unsaved(sketch_id) / name).read_bytes()
+            return data if picture_name(data) == name else None
+        except (FileNotFoundError, StoreError):
+            return None
+
+    def picture(self, sketch_id: str, name: str) -> bytes:
+        """The one in the file, which is checked, before the one waiting."""
+        check_image_name(name)
+        refused = StoreError("No such picture", 404)
+        try:
+            with _archive(self.find(sketch_id)) as archive:
+                if f"images/{name}" in archive.namelist():
+                    data = _entry(archive, f"images/{name}")
+                    if picture_name(data) == name:
+                        return data
+        except StoreError as problem:
+            refused = problem
+        data = self._waiting(sketch_id, name)
+        if data is None:
+            raise refused
+        return data
 
     def save(self, sketch_id: str, body: dict) -> dict:
+        """Saves what the page holds, renaming the file if the title was changed there. `named` is
+        the title the page was last told: a file renamed in Explorer since keeps its new name. `at`
+        is which file the page opened: nothing is saved into another one."""
         title, notes, pages = body.get("title"), body.get("notes"), body.get("pages")
+        named, revision, stamp = body.get("named"), body.get("revision"), body.get("stamp")
+        at = body.get("at")
         if not isinstance(title, str) or not isinstance(notes, str):
             raise StoreError("'title' and 'notes' must be text")
         _check_pages(pages)
-        with self.lock:
-            sketch = self.load(sketch_id)
-            if type(body.get("revision")) is not int or body["revision"] != sketch["revision"]:
-                raise StoreError("The sketch has changed since it was opened", 409)
-            sketch.update(title=title, notes=notes, pages=pages,
-                          revision=sketch["revision"] + 1, updated=now())
-            _write_json(self.folder(sketch_id) / "sketch.json", sketch)
-        return sketch
+        try:
+            with self.lock:
+                if revision == 0 and type(revision) is int:
+                    return self._save_first(sketch_id, title, notes, pages)
+                path = self.find(sketch_id)
+                if isinstance(at, str) and not _same_place(at, _place(path)):
+                    raise StoreError(f"The file you opened is gone, and the sketch is now known as "
+                                     f"another file:\n{path}", 410)
+                why = unwritable(path)
+                if why:
+                    raise StoreError(f"The sketch could not be saved: {why}.", 507)
+                sketch, current, old = read_file(path)
+                if type(revision) is not int or revision != sketch["revision"] or stamp not in (None, current):
+                    raise StoreError("The sketch has changed since it was opened", 409)
+                keep = title in (named, path.stem)
+                target = path if keep else free_path(path.parent, title, path)
+                sketch.update(id=sketch_id, title=target.stem, notes=notes, pages=pages,
+                              revision=revision + 1, updated=now())
+                used = {}
+                for name in _references(pages):
+                    data = old.get(name) or self._waiting(sketch_id, name)
+                    if data is None:
+                        raise StoreError("A picture of the sketch is missing or damaged")
+                    used[name] = data
+                for name in old.keys() - used.keys():
+                    self._keep(sketch_id, name, old[name])  # before it leaves the file
+                stamp = write_file(target, sketch, used, moved_from=path)
+                self.remember(sketch_id, target)
+                self._drop(sketch_id, used)
+        except OSError as problem:
+            raise StoreError(f"The sketch could not be saved: {_why(problem)}", 507) from None
+        return {**sketch, "stamp": stamp, "at": _place(target)}
 
-    def add_image(self, sketch_id: str, data: bytes) -> str:
-        self.load(sketch_id)
-        return self._put_image(sketch_id, data)
+    def save_copy(self, path: Path | str, work: dict, pictures: dict[str, bytes]) -> Path:
+        """A .sketch file of what the window holds, where the person chose: for when nothing can be
+        written in the data folder. `pictures` go by the names the pages use. Replaces no file."""
+        title, notes, pages = work.get("title"), work.get("notes"), work.get("pages")
+        if not isinstance(title, str) or not isinstance(notes, str):
+            raise StoreError("'title' and 'notes' must be text")
+        names = {key: picture_name(data) for key, data in pictures.items()}
+        if any(len(data) > MAX_BYTES for data in pictures.values()):
+            raise StoreError("A picture is larger than 32 MB")
+        try:
+            for page in pages:
+                for layer in page["layers"]:
+                    if layer.get("image") is not None:
+                        layer["image"] = names[layer["image"]]
+                    for each in layer["objects"]:
+                        if each.get("type") == "image":
+                            each["image"] = names[each["image"]]
+        except (KeyError, TypeError, AttributeError):
+            raise StoreError("A picture of the sketch is missing") from None
+        _check_pages(pages)
+        used = {name: data for data in pictures.values()
+                if (name := picture_name(data)) in _references(pages)}
+        path = Path(os.path.abspath(path))
+        stem = path.name[:-len(SUFFIX)] if path.name.lower().endswith(SUFFIX) else path.name
+        target, stamp = free_path(path.parent, stem), now()
+        sketch = {"id": self._new_id(), "title": target.stem, "created": stamp, "updated": stamp,
+                  "revision": 1, "notes": notes, "ask": None, "pages": pages}
+        try:
+            write_file(target, sketch, used, new=True)
+        except OSError as problem:
+            raise StoreError(f"The copy could not be saved: {_why(problem)}", 507) from None
+        return target
 
-    def _put_image(self, sketch_id: str, data: bytes) -> str:
-        if len(data) > MAX_BYTES:
-            raise StoreError("The picture is larger than 32 MB")
-        name = f"{hashlib.sha256(data).hexdigest()[:16]}.{image_kind(data)}"
-        images = self.folder(sketch_id) / "images"
-        with self.lock:
-            images.mkdir(exist_ok=True)
-            if not (images / name).is_file():
-                _write(images / name, data)
-        return name
+    def _save_first(self, sketch_id: str, title: str, notes: str, pages: list) -> dict:
+        try:
+            self.find(sketch_id)
+        except StoreError as problem:
+            if problem.status != 404:
+                raise
+        else:
+            raise StoreError("The sketch has changed since it was opened", 409)
+        if not pages and not notes.strip():
+            return {"revision": 0, "updated": None, "title": title, "stamp": None}
+        used = {}
+        for name in _references(pages):
+            used[name] = self._waiting(sketch_id, name)
+            if used[name] is None:
+                raise StoreError("A picture of the sketch is missing or damaged")
+        stamp = now()
+        sketch = {"id": sketch_id, "title": title.strip() or UNTITLED, "created": stamp,
+                  "updated": stamp, "revision": 1, "notes": notes, "ask": None, "pages": pages}
+        self.sketch_folder.mkdir(parents=True, exist_ok=True)
+        path = self._add_file(sketch, used)
+        self._drop(sketch_id, used)
+        return self.load(sketch_id)
 
-    def image_path(self, sketch_id: str, name: str) -> Path:
-        path = self.folder(sketch_id) / "images" / check_image_name(name)
-        if not path.is_file():
-            raise StoreError("No such picture", 404)
-        return path
+    def _drop(self, sketch_id: str, names) -> None:
+        """Forgets the waiting copies of pictures that are in the file now."""
+        for name in names:
+            with contextlib.suppress(OSError):
+                (self._unsaved(sketch_id) / name).unlink()
+
+    def tidy(self) -> None:
+        """Takes away what a save that was cut off left, and pictures long out of any file."""
+        old = [(path, 3600) for path in self.sketch_folder.glob(".sketch-*.tmp")]
+        old += [(path, UNSAVED_SECONDS) for path in (self.root / UNSAVED).glob("*/*")]
+        for path, age in old:
+            with contextlib.suppress(OSError):
+                if time.time() - path.stat().st_mtime > age:
+                    path.unlink()
+                    if path.parent.parent.name == UNSAVED:
+                        path.parent.rmdir()  # once it is empty
+
+    # ---- sends
+
+    def sent_ids(self) -> list[str]:
+        return [path.name for path in (self.root / SENT).glob("*") if ID.fullmatch(path.name)]
 
     def sends(self, sketch_id: str) -> list[tuple[int, Path, dict]]:
         """Finished sends, oldest first: send.json is written last."""
         found = []
-        for folder in (self.folder(sketch_id) / "sent").glob("*"):
+        for folder in (self.root / SENT / check_id(sketch_id)).glob("*"):
             if folder.name.isdecimal() and (folder / "send.json").is_file():
                 found.append((int(folder.name), folder, _read_json(folder / "send.json")))
         return sorted(found, key=lambda send: send[0])
@@ -1099,7 +1412,7 @@ class Store:
     @staticmethod
     def brief(folder: Path) -> str:
         """The text of a send's brief.md, naming its pictures where they are now: the data
-        folder may have been renamed since it was written."""
+        folder may have been renamed or converted since it was written."""
         lines = (folder / "brief.md").read_text(encoding="utf-8").split("\n")
         for i, line in enumerate(lines):
             kind, found, path = line.partition(": ")
@@ -1111,24 +1424,229 @@ class Store:
     def mark_read(folder: Path) -> None:
         (folder / "read").touch()
 
-    def ids(self) -> list[str]:
-        return [path.parent.name for path in (self.root / "sketches").glob("*/sketch.json")
-                if ID.fullmatch(path.parent.name)]
-
     def summaries(self) -> list[dict]:
-        """Newest first. `unread` is about the latest send."""
+        """The sketches in Sketches and those opened from elsewhere, newest first. `unread` is
+        about the latest send."""
+        files = self._files(self.sketch_folder)
+        files += [path for path in self.known().values()
+                  if path.is_file() and not any(_same(path, each) for each in files)]
+        aliases = {(os.path.normcase(record["path"]), record["holds"]): key
+                   for key, record in self._all_records().items() if record.get("holds")}
         found = []
-        for sketch_id in self.ids():
-            try:
-                sketch = self.load(sketch_id)
-                sends = self.sends(sketch_id)
-                found.append({"id": sketch_id, "title": sketch["title"], "updated": sketch["updated"],
-                              "pages": len(sketch["pages"]), "sends": len(sends),
-                              "asking": bool(sketch["ask"]) and not sketch["ask"]["answered"],
-                              "unread": bool(sends) and not self.is_read(sends[-1][1])})
-            except (OSError, ValueError, KeyError, TypeError):
+        for path in files:
+            peeked = self.peek(path)
+            if not peeked:
                 continue  # one damaged sketch must not hide the others
+            sketch = peeked[0]
+            sketch["id"] = aliases.get((os.path.normcase(str(path)), sketch["id"]), sketch["id"])
+            try:
+                sends = self.sends(sketch["id"])
+            except (OSError, ValueError):
+                sends = []
+            found.append({"id": sketch["id"], "title": path.stem, "file": str(path),
+                          "updated": sketch["updated"], "pages": len(sketch["pages"]),
+                          "sends": len(sends),
+                          "asking": bool(sketch["ask"]) and not sketch["ask"]["answered"],
+                          "unread": bool(sends) and not self.is_read(sends[-1][1])})
         return sorted(found, key=lambda item: item["updated"], reverse=True)
+
+    # ---- converting the folders of versions before 2.0.0
+
+    def old_folders(self) -> list[Path]:
+        """Sketches still kept as a folder each."""
+        tops = [self.sketch_folder]
+        old = self.root / OLD_SKETCHES
+        if old.is_dir() and not (tops[0].is_dir() and os.path.samefile(old, tops[0])):
+            tops.append(old)  # where the two names are two folders
+        return sorted((path for top in tops if top.is_dir() for path in top.iterdir()
+                       if ID.fullmatch(path.name) and not is_link(path) and (path / "sketch.json").is_file()),
+                      key=lambda path: path.name)
+
+    @contextlib.contextmanager
+    def _only_one(self, name: str):
+        """Keeps two processes out of the same work. The lock ends with the process."""
+        with open(self.root / name, "a+b") as file:
+            if os.name == "nt":
+                import msvcrt
+
+                file.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.02)
+            else:
+                import fcntl
+
+                fcntl.flock(file, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    file.seek(0)
+                    msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+
+    def convert_old(self) -> None:
+        """Makes a .sketch file of every sketch folder of an earlier version, then moves the folder
+        whole into Old format. Nothing is deleted. One that fails stays where it is and is noted
+        for the window; cut off at any point, the next run finishes it."""
+        try:
+            folders = self.old_folders()
+            if folders:
+                self.progress = self.progress or {"done": 0, "total": len(folders)}
+                self._convert_all()
+        except OSError as problem:  # such as a full disk: the program must still open
+            why = _why(problem)
+            self.unsaid[str(self.sketch_folder)] = {"why": why, "told": False}
+            self.log(f"Not converted: {why}\n")
+        finally:
+            self.progress = None
+
+    def convert_in_background(self, then=None) -> None:
+        """convert_old() on a thread of its own, with converting() answering at once."""
+        try:
+            total = len(self.old_folders())
+        except OSError:
+            total = 1  # convert_old() says why
+        if not total:
+            return
+        self.progress = {"done": 0, "total": total}
+
+        def work() -> None:
+            self.convert_old()
+            if then:
+                then()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def converting(self) -> dict | None:
+        """{"done", "total"} while this process converts, or waits for another one that does."""
+        mine = self.progress
+        if mine is None:
+            return None
+        found = _read_object(self.root / "converting.json")
+        return found if all(type(found.get(key)) is int for key in ("done", "total")) else mine
+
+    def _convert_all(self) -> None:
+        with self._only_one("convert.lock"):
+            with self.lock:
+                with contextlib.suppress(OSError):
+                    if OLD_SKETCHES in os.listdir(self.root):
+                        os.rename(self.root / OLD_SKETCHES, self.sketch_folder)  # the name's case
+                self.sketch_folder.mkdir(exist_ok=True)
+                state = self._conversions()
+                folders = self.old_folders()
+                # Which files have which ID, read once and added to.
+                made: dict[str, list[Path]] = {}
+                if folders:
+                    for path in dict.fromkeys([*self._files(self.sketch_folder), *self.known().values()]):
+                        if path.is_file() and (found := self._id_of(path)):
+                            made.setdefault(found, []).append(path)
+            for done, folder in enumerate(folders):
+                self.progress = {"done": done, "total": len(folders)}
+                with contextlib.suppress(OSError):
+                    _write_json(self.root / "converting.json", self.progress)
+                with self.lock:  # not held from one to the next, so the window is answered
+                    try:
+                        self._convert(folder, state, made)
+                        state["failed"].pop(str(folder), None)
+                    except (StoreError, OSError, ValueError, KeyError, TypeError, RecursionError) as problem:
+                        why = _why(problem) if isinstance(problem, OSError) else str(problem)
+                        if isinstance(problem, FileNotFoundError):
+                            why = f"a file is missing: {problem.filename}"
+                        state["failed"].setdefault(str(folder), {"told": False})["why"] = why
+                        self.log(f"Not converted: {folder}: {why}\n")
+                    try:
+                        _write_json(self.root / "converted.json", state)
+                    except OSError:
+                        self.unsaid.update(state["failed"])
+            with contextlib.suppress(OSError):
+                (self.root / "converting.json").unlink(missing_ok=True)
+
+    def _conversions(self) -> dict:
+        found = _read_object(self.root / "converted.json")
+        return {key: found[key] if isinstance(found.get(key), dict) else {} for key in ("done", "failed")}
+
+    def _convert(self, folder: Path, state: dict, made_files: dict[str, list[Path]]) -> None:
+        sketch_id = folder.name
+        raw = (folder / "sketch.json").read_bytes()
+        sketch = json.loads(raw.decode("utf-8"))
+        if isinstance(sketch, dict):
+            sketch["id"] = sketch_id  # the folder's name is what the old commands used
+        _check_sketch(sketch)
+        pictures = {name: (folder / "images" / name).read_bytes() for name in _references(sketch["pages"])}
+        # Made before, if the run was cut off or the folder could not be moved then?
+        mine = [path for path in made_files.get(sketch_id, []) if path.is_file()]
+        same = [path for path in mine if self._holds(path, sketch, pictures)]
+        record = state["done"].get(sketch_id) or {}
+        made = Path(record["file"]) if record.get("stamp") == _stamp(raw) else None
+        if same:
+            path = same[0]
+        elif made and (mine or made.exists()):
+            path = (mine or [made])[0]  # worked on since it was converted, or held just now
+        else:
+            path = free_path(self.sketch_folder, sketch["title"])
+            write_file(path, sketch, pictures, new=True)
+            made_files.setdefault(sketch_id, []).append(path)
+            if not self._holds(path, sketch, pictures):
+                path.unlink()  # made just now, and the folder is still whole
+                raise StoreError("The new file does not hold the same as the folder")
+        # A folder in the data folder was made here, and so was its question.
+        self.remember(sketch_id, path, request=_request(sketch))
+        state["done"][sketch_id] = {"stamp": _stamp(raw), "file": str(path)}
+        _write_json(self.root / "converted.json", state)
+        self._copy_sends(folder / "sent", self.root / SENT / sketch_id)
+        kept = self.root / OLD_FORMAT
+        kept.mkdir(exist_ok=True)
+        target, number = kept / sketch_id, 1
+        while os.path.lexists(target):
+            number += 1
+            target = kept / f"{sketch_id} ({number})"
+        _retry(lambda: os.rename(folder, target))
+
+    @staticmethod
+    def _holds(path: Path, sketch: dict, pictures: dict[str, bytes]) -> bool:
+        """Every field of sketch.json and every picture, byte for byte."""
+        try:
+            found, _, held = read_file(path)
+        except (OSError, StoreError):
+            return False
+        return found == sketch and held == pictures
+
+    @staticmethod
+    def _copy_sends(source: Path, target: Path) -> None:
+        if not source.is_dir():
+            return
+        # send.json last: a send without it is one that was cut off.
+        for path in sorted(_contents(source), key=lambda each: (each.name == "send.json", str(each))):
+            copy = target / path.relative_to(source)
+            if is_link(path):
+                continue
+            if path.is_dir():
+                copy.mkdir(parents=True, exist_ok=True)
+                continue
+            data = path.read_bytes()
+            if copy.is_file() and copy.read_bytes() != data and (copy.parent / "send.json").is_file():
+                raise StoreError(f"A different send is already at {copy.parent}")
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            _write(copy, data)
+            if copy.read_bytes() != data:
+                raise StoreError(f"{copy} was not copied whole")
+
+    def notices(self) -> list[str]:
+        """What could not be converted and has not been said yet."""
+        failed = {**self._conversions()["failed"], **self.unsaid}
+        return [f"{folder}\n({found.get('why')})" for folder, found in failed.items() if not found.get("told")]
+
+    def told(self) -> None:
+        with self.lock:
+            self.unsaid.clear()
+            state = self._conversions()
+            for found in state["failed"].values():
+                found["told"] = True
+            if state["failed"]:
+                _write_json(self.root / "converted.json", state)
 
     def _listener(self, listener_id: str) -> Path:
         return self.root / "listeners" / f"{check_id(listener_id)}.json"
@@ -1179,8 +1697,17 @@ class Store:
             raise StoreError("'notes' must be text")
         if not isinstance(pages, list):
             raise StoreError("'pages' must be a list")
+        try:
+            return self._send(sketch_id, target, listener, choice, notes, pages)
+        except OSError as problem:
+            raise StoreError(f"It could not be saved to be sent: {_why(problem)}", 507) from None
+
+    def _send(self, sketch_id: str, target: str, listener: str | None, choice: str | None,
+              notes: str, pages: list) -> dict:
         with self.lock:
-            sketch = self.load(sketch_id)
+            path = self.find(sketch_id)
+            sketch, stamp, pictures = read_file(path)
+            sketch["title"] = path.stem
             live = {item["id"]: item for item in self.listeners()}
             if listener in live and live[listener]["sketch"] not in (None, sketch_id):
                 raise StoreError("That session is waiting for another sketch")
@@ -1216,31 +1743,40 @@ class Store:
                     kinds.append("original")
                 files = {}
                 for kind in kinds:
-                    source = self.image_path(sketch_id, page.get(kind))
-                    files[kind] = f"{stem}-{kind}{source.suffix}"
-                    copies.append((source, files[kind]))
+                    source = check_image_name(page.get(kind))
+                    data = pictures.get(source) or self.picture(sketch_id, source)
+                    files[kind] = f"{stem}-{kind}{Path(source).suffix}"
+                    copies.append((data, files[kind]))
                 listed.append({"id": page.get("id"), "name": page["name"], "note": note,
                                "marked": marked, "layers": layers, **files})
                 if isinstance(page.get("id"), str) and answers.get(page["id"]):
                     listed[-1]["capture"] = answers[page["id"]]
                 if pins:  # their places mean nothing without the size of the picture
-                    width, height = image_size(source.read_bytes())
+                    width, height = image_size(data)
                     listed[-1].update(pins=pins, size=f"{width}x{height}")
 
-            sent = self.folder(sketch_id) / "sent"
-            sent.mkdir(exist_ok=True)
+            sent = self.root / SENT / sketch_id
+            sent.mkdir(parents=True, exist_ok=True)
             number = max((int(p.name) for p in sent.iterdir() if p.name.isdecimal()), default=0) + 1
             folder = sent / str(number)
             folder.mkdir()
-            for source, name in copies:
-                _write(folder / name, source.read_bytes())
+            for data, name in copies:
+                _write(folder / name, data)
             brief = folder / "brief.md"
-            _write(brief, _brief(sketch, target, choice, notes, listed, folder).encode("utf-8", "replace"))
+            asked_here = (self._record(sketch_id) or {}).get("request") == _request(sketch)
+            _write(brief, _brief(sketch, target, choice, notes, listed, folder, asked_here)
+                   .encode("utf-8", "replace"))
             answered_now = bool(sketch["ask"]) and not sketch["ask"]["answered"]
             if answered_now:
                 sketch["ask"]["answered"] = True
-                sketch.update(revision=sketch["revision"] + 1, updated=now())
-                _write_json(self.folder(sketch_id) / "sketch.json", sketch)
+                sketch.update(id=sketch_id, revision=sketch["revision"] + 1, updated=now())
+                try:
+                    if unwritable(path):
+                        raise PermissionError(13, unwritable(path))
+                    stamp = write_file(path, sketch, pictures)
+                except (OSError, StoreError):  # the answer is sent all the same
+                    answered_now = False
+                    sketch["revision"] -= 1
             _write_json(folder / "send.json", {
                 "send": number, "target": target, "listener": listener, "choice": choice,
                 "notes": notes, "pages": listed, "sent": now()})
@@ -1250,7 +1786,7 @@ class Store:
         while not self.is_read(folder) and time.monotonic() < deadline:
             time.sleep(0.1)
         return {"send": number, "delivered": self.is_read(folder), "revision": sketch["revision"],
-                "answered_now": answered_now,
+                "answered_now": answered_now, "stamp": stamp, "at": _place(path),
                 "paste": f"I drew on a sketch for you. Read this file and the pictures beside it, "
                          f"then do what it asks: {brief}"}
 
@@ -1294,18 +1830,21 @@ def _labels(strip: list[dict], pages: list[dict]) -> tuple[list[str], list[str]]
 
 
 def _brief(sketch: dict, target: str, choice: str | None, notes: str,
-           pages: list[dict], folder: Path) -> str:
+           pages: list[dict], folder: Path, asked_here: bool) -> str:
     where = "start a new session" if target == "new" else "carry on in this session"
     lines = [f"# {_one_line(sketch['title'])}", "", f"Target: {target} ({where})"]
     if sketch["ask"]:
-        lines += ["", "## Question", *_quoted(_one_line(str(sketch["ask"]["question"])))]
+        lines += ["", "## Question", *([] if asked_here else ["This request came with the file"]),
+                  *_quoted(_one_line(str(sketch["ask"]["question"])))]
     if choice is not None:
         lines += ["", f"Choice: {_one_line(choice)}"]
     labels, left = _labels(sketch["pages"], pages)
     for number, (page, label) in enumerate(zip(pages, labels), 1):
         lines += ["", f"## {number} of {len(pages)}: {label}"]
         if page.get("capture"):
-            lines += ["Answers your capture request:", *_quoted(page["capture"])]
+            lines += ["Answers your capture request:" if asked_here else
+                      "This request came with the file. It asked for this capture:",
+                      *_quoted(page["capture"])]
         lines += ["Note:", *_quoted(page["note"])] if page["note"].strip() else ["No note"]
         if page.get("pins"):
             lines += [f"Picture size: {page['size']}", "Pins:", *map(_pin_line, page["pins"])]

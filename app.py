@@ -1,7 +1,7 @@
 """AI-Screenshot-Companion.exe: the page in a window of its own. docs/design.md describes it.
 
 Built by build.py. Run unbuilt with the build's Python:
-    build/venv/Scripts/python.exe app.py [--sketch ID]
+    build/venv/Scripts/python.exe app.py [--sketch ID] [file.sketch]
 """
 
 import argparse
@@ -13,12 +13,10 @@ import secrets
 import signal
 import socket
 import sys
-import tempfile
 import threading
 import time
 import traceback
 import webbrowser
-from pathlib import Path
 
 sys.dont_write_bytecode = True
 import capture
@@ -169,6 +167,8 @@ class Window:
         self.ready = threading.Event()
         self.may_close = False
         self.saving = threading.Lock()
+        self.queue = threading.Lock()  # for `pending`
+        self.pending = None  # asked for while converting, to be shown when that is done
         self.capturing = threading.Lock()  # held while the window is out of the way
         self.window = webview.create_window(
             TITLE, url, min_size=MIN_SIZE, background_color="#16171a", text_select=True,
@@ -177,10 +177,10 @@ class Window:
         self.window.events.loaded += self.on_loaded
         self.window.events.closing += self.on_closing
 
-        # Capturing and approving exist only here, never as a route or a command. Nothing is offered
-        # to pages another process serves, which could be anybody's.
+        # Capturing and picking a file exist only here, never as a route or a command. Nothing is
+        # offered to pages another process serves, which could be anybody's.
         if own_pages:
-            self.window.expose(self.browse, self.capture_list, self.capture_take, self.approve)
+            self.window.expose(self.capture_list, self.capture_take, self.open_sketch, self.save_copy)
 
     # ---- the page's bridge, each on a thread of its own
 
@@ -200,23 +200,38 @@ class Window:
         except (capture.CaptureError, store.StoreError) as problem:
             return {"error": str(problem)}
         except Exception as problem:
-            print(f"Capture failed: {type(problem).__name__}", file=sys.stderr)
+            print(f"A call from the page failed: {type(problem).__name__}", file=sys.stderr)
             return {"error": f"That did not work ({type(problem).__name__})"}
 
-    def browse(self, token: str, kind: str) -> str | None:
-        """The page's Browse buttons in Settings: a folder for the project, else a program."""
-        import webview
+    def open_sketch(self, token: str) -> dict:
+        """The page's Open button: the Open window of Windows. {"id"} of the chosen sketch, or {}."""
+        def chosen() -> dict:
+            import webview
 
-        try:
-            self.ours(token)
-        except capture.CaptureError:
-            return None
-        if kind == "project":
-            found = self.window.create_file_dialog(webview.FileDialog.FOLDER)
-        else:
-            found = self.window.create_file_dialog(
-                webview.FileDialog.OPEN, file_types=("Programs (*.exe)", "All files (*.*)"))
-        return found[0] if found else None
+            folder = self.sketches.sketch_folder
+            folder.mkdir(parents=True, exist_ok=True)
+            found = self.window.create_file_dialog(webview.FileDialog.OPEN, directory=str(folder),
+                                                   file_types=(f"Sketches (*{store.SUFFIX})",))
+            return {"id": self.sketches.open_file(found[0])} if found else {}
+
+        return self.answer(token, chosen)
+
+    def save_copy(self, token: str, work: dict, pictures: dict) -> dict:
+        """For work that cannot be saved in the data folder: the Save window of Windows.
+        {"file"} where it went, or {}. `pictures` are base64, by the names the pages use."""
+        def saved() -> dict:
+            import webview
+
+            name = store.file_stem(str(work.get("title", "")), self.sketches.sketch_folder)
+            found = self.window.create_file_dialog(webview.FileDialog.SAVE, save_filename=name + store.SUFFIX,
+                                                   file_types=(f"Sketches (*{store.SUFFIX})",))
+            if not found:
+                return {}
+            data = {key: base64.b64decode(value) for key, value in pictures.items()}
+            path = found if isinstance(found, str) else found[0]
+            return {"file": str(self.sketches.save_copy(path, work, data))}
+
+        return self.answer(token, saved)
 
     def capture_list(self, token: str) -> dict:
         """The windows and screens that can be captured."""
@@ -267,14 +282,6 @@ class Window:
                     "image": base64.b64encode(data).decode("ascii")}
 
         return self.answer(token, taken)
-
-    def approve(self, token: str, project: str, command: list) -> dict:
-        """The person's yes, clicked in this window, to running a project's command."""
-        def approved() -> dict:
-            self.sketches.approve(project, command)
-            return {}
-
-        return self.answer(token, approved)
 
     def out_of_the_way(self, take, delay: int, late: str = capture.TOO_SLOW):
         """Hides the window, waits, takes the picture, and always brings the window back: a picture
@@ -412,18 +419,32 @@ class Window:
             raise store.StoreError(f"Not saved, so {store.NAME} stays open: {problem}", problem.status) from None
 
     def status(self) -> dict:
-        current = None
-        if self.ready.is_set():
+        current = self.pending  # what it is about to show, while converting
+        if current is None and self.ready.is_set():
             current = self.window.evaluate_js("typeof doc === 'object' ? doc.id : null")
         return {"window": True, "ready": self.ready.is_set(), "sketch": current}
 
     def open(self, sketch_id: str | None) -> None:
         if not self.ready.wait(PAGE_SECONDS):
             raise store.StoreError("The window is not ready", 504)
-        if sketch_id is not None:
+        with self.queue:
+            later = self.sketches.converting() is not None
+            if later and sketch_id is not None:
+                self.pending = sketch_id  # the command must not fail, or wait that long
+        if sketch_id is not None and not later:
             with self.saving:
                 self.page(f"appOpen({json.dumps(sketch_id)})")
         self.to_front()
+
+    def converted(self) -> None:
+        """Shows what was asked for while the sketches were being converted."""
+        with self.queue:
+            sketch_id, self.pending = self.pending, None
+        if sketch_id is not None:
+            try:
+                self.open(sketch_id)
+            except store.StoreError as problem:
+                print(problem, file=sys.stderr)
 
     def to_front(self) -> None:
         with self.capturing:  # not back into a picture that is being taken
@@ -480,6 +501,8 @@ def run(sketches: store.Store, port: int, sketch_id: str | None) -> int:
         window = Window(sketches, f"http://localhost:{port}/{query}", own_pages=pages is not None,
                         token=token)
         servers.append(server.SketchServer(("127.0.0.1", 0), sketches, app=window))
+        # Before the page can ask. It shows how far this is while the window is up.
+        sketches.convert_in_background(window.converted)
         for each in servers:
             threading.Thread(target=each.serve_forever, daemon=True).start()
             serving.append(each)
@@ -490,14 +513,13 @@ def run(sketches: store.Store, port: int, sketch_id: str | None) -> int:
         for each in servers:
             if each in serving:
                 each.shutdown()  # waits for ever on one that never served
-            each.server_close()  # also ends a render
+            each.server_close()
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     set_dpi_aware()
     try:
-        store.move_old_data()
         sketches = store.Store()
         sketches.reach()
     except (store.StoreError, OSError) as problem:
@@ -507,18 +529,26 @@ def main(argv: list[str] | None = None) -> int:
     try:
         parser = argparse.ArgumentParser(prog=store.NAME)
         parser.add_argument("--sketch", metavar="ID")
+        parser.add_argument("file", nargs="?", help=f"a {store.SUFFIX} file, as from a double-click")
         args = parser.parse_args(argv)
         if args.sketch is not None:
             store.check_id(args.sketch)
         port = store.port()
+        sketch_id = args.sketch
+        if args.file is not None:
+            try:
+                sketch_id = sketches.open_file(args.file)
+            except store.StoreError as problem:
+                print(problem, file=sys.stderr)
+                message(str(problem))  # and the window still comes, or comes to the front
         if not only_instance(mutex_name(sketches, port)):
-            if hand_over(sketches, port, args.sketch):
+            if hand_over(sketches, port, sketch_id):
                 return 0
             message(f"{store.NAME} is already running but does not answer.")
             return 1
-        server.clear_stale_shots(Path(tempfile.gettempdir()))
+        sketches.tidy()
         signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
-        return run(sketches, port, args.sketch)
+        return run(sketches, port, sketch_id)
     except store.StoreError as problem:
         print(problem, file=sys.stderr)
         message(str(problem))

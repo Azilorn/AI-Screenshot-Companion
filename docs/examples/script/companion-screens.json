@@ -1,5 +1,0 @@
-{
-  "screens": ["main", "options"],
-  "command": ["python", "tools/shot.py", "{name}", "{out}", "{width}", "{height}"],
-  "seconds": 60
-}

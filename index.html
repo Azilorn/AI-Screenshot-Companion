@@ -11,16 +11,15 @@
 <body>
   <header id="topbar">
     <input id="title" type="text" maxlength="120" placeholder="Untitled sketch" aria-label="Sketch title">
-    <button id="btn-open" title="Open a sketch" aria-label="Open a sketch">Open</button>
+    <button id="btn-open" title="Open a sketch" aria-label="Open a sketch" hidden>Open</button>
     <button id="btn-new" title="New sketch" aria-label="New sketch">New</button>
-    <button id="btn-add" title="Add picture" aria-label="Add picture">Add picture</button>
+    <button id="btn-add" title="Add scene" aria-label="Add scene">Add scene</button>
     <button id="btn-capture" title="Capture a window or screen" aria-label="Capture a window or screen" hidden>Capture</button>
     <span id="save-state" role="status" aria-live="polite">New</span>
     <button id="btn-undo" class="icon" title="Undo (Ctrl+Z)" aria-label="Undo (Ctrl+Z)">&#8630;</button>
     <button id="btn-redo" class="icon" title="Redo (Ctrl+Y)" aria-label="Redo (Ctrl+Y)">&#8631;</button>
     <button id="btn-copy" title="Copy picture (Ctrl+C)" aria-label="Copy picture (Ctrl+C)">Copy</button>
     <button id="btn-export" title="Export PNG" aria-label="Export PNG">Export PNG</button>
-    <button id="btn-settings" title="Settings" aria-label="Settings">Settings</button>
     <button id="btn-show-send" class="primary">Send</button>
     <button id="btn-panel" class="icon" title="Show or hide the side panel" aria-label="Show or hide the side panel" aria-expanded="true">&#9707;</button>
   </header>
@@ -66,10 +65,14 @@
         <div id="ask-choices"></div>
       </div>
       <div id="captures" hidden></div>
+      <div id="repaired" role="alert" hidden>
+        <span id="repaired-text"></span>
+        <button id="btn-repaired-ok">OK</button>
+      </div>
       <div id="banner" role="alert" hidden>
         <span id="banner-text"></span>
         <button id="btn-load-newer">Load the newer one</button>
-        <button id="btn-save-copy">Save mine as a copy</button>
+        <button id="btn-save-copy">Save mine under a new name</button>
       </div>
       <div id="strip">
         <button id="btn-strip" class="icon" title="Expand the review strip" aria-label="Expand the review strip" aria-expanded="false">&#9656;</button>
@@ -106,7 +109,7 @@
         <textarea id="text-editor" aria-label="Text on the drawing" spellcheck="false" wrap="off" hidden></textarea>
         <div id="empty" hidden>
           <p>Paste (Ctrl+V), drop a picture here, or:</p>
-          <button id="empty-add">Add picture</button>
+          <button id="empty-add">Add scene</button>
           <button id="empty-blank">Blank page</button>
         </div>
         <div id="toast" role="status" aria-live="polite" hidden></div>
@@ -158,31 +161,16 @@
   <input id="file-input" type="file" accept="image/*" multiple hidden>
 
   <dialog id="dlg-add">
-    <h2>Add picture</h2>
-    <p>Paste (Ctrl+V), drag a picture in, or:</p>
+    <h2>Add scene</h2>
     <div class="actions start">
       <button id="btn-file" class="primary">Open file</button>
-      <button id="btn-blank">Blank page</button>
       <button id="btn-add-capture" hidden>Capture</button>
+      <button id="btn-blank">Blank page</button>
     </div>
-    <input id="screen-search" type="search" placeholder="Search project screens" aria-label="Search project screens" hidden>
-    <div id="screen-list" hidden></div>
-    <div id="no-project" hidden>
-      <p id="no-project-why"></p>
-      <button id="btn-choose-project">Choose a project folder</button>
-    </div>
-    <label id="shot-size-label" hidden>Size <select id="shot-size">
-      <option value="1280x720">1280 x 720</option>
-      <option value="1920x1080">1920 x 1080</option>
-      <option value="2560x1440">2560 x 1440</option>
-      <option value="3840x2160">3840 x 2160</option>
-    </select></label>
-    <div id="shot-progress" hidden><progress></progress> <span id="shot-status"></span></div>
-    <div id="shot-error" class="error"></div>
+    <p class="hint">You can also paste (Ctrl+V) or drag a picture in.</p>
     <div class="actions">
       <span class="grow"></span>
       <button id="btn-add-cancel">Cancel</button>
-      <button id="btn-render" class="primary" disabled hidden>Add screens</button>
     </div>
   </dialog>
 
@@ -216,43 +204,9 @@
     </div>
   </dialog>
 
-  <dialog id="dlg-settings">
-    <h2>Settings</h2>
-    <label for="set-project">Project folder (optional)</label>
-    <p class="hint">To add its screens as pictures, from a folder with companion-screens.json (any program), or a Godot project with tools/screenshots.gd.</p>
-    <div class="path-row">
-      <input id="set-project" type="text" spellcheck="false" placeholder="None">
-      <button id="btn-browse-project" data-browse="project" hidden>Browse</button>
-    </div>
-    <div id="godot-settings" hidden>
-      <label for="set-godot">Godot program</label>
-      <div class="path-row">
-        <input id="set-godot" type="text" spellcheck="false">
-        <button id="btn-browse-godot" data-browse="godot" hidden>Browse</button>
-      </div>
-    </div>
-    <div id="settings-error" class="error" role="alert"></div>
-    <div class="actions">
-      <span class="grow"></span>
-      <button id="btn-settings-cancel">Cancel</button>
-      <button id="btn-settings-save" class="primary">Save</button>
-    </div>
-  </dialog>
-
-  <dialog id="dlg-open">
-    <h2>Sketches</h2>
-    <div id="sketch-list"></div>
-    <div class="actions"><span class="grow"></span><button id="btn-open-cancel">Close</button></div>
-  </dialog>
-
-  <dialog id="dlg-approve" aria-label="Run this command?">
-    <p>Run this command to make the pictures?</p>
-    <p id="approve-project"></p>
-    <p id="approve-count"></p>
-    <div id="approve-command" tabindex="0"></div>
-    <p>It, and any script it starts, can do whatever you can on this computer.</p>
-    <p id="approve-more" class="hint">Scroll to the end of the command to run it.</p>
-    <div class="actions"><button id="btn-approve-cancel">Cancel</button><button id="btn-approve-run" class="primary">Run this command</button></div>
+  <dialog id="dlg-converting">
+    <p id="converting-text" role="status"></p>
+    <p class="hint">Sketches from the earlier version are being made into files. Nothing is deleted.</p>
   </dialog>
 
   <dialog id="dlg-ask">

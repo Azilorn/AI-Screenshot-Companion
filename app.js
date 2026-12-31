@@ -11,6 +11,7 @@ const stage = $('stage');
 const editor = $('text-editor');
 
 const FONT = 'system-ui, sans-serif';
+const UNTITLED = 'Untitled sketch';
 const LINE = 1.25;
 const HISTORY_LIMIT = 200;
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
@@ -70,7 +71,9 @@ const ui = {
 };
 
 function blankDoc() {
-  return { id: null, title: '', revision: 0, notes: '', ask: null, captures: [], pages: [] };
+  // `named` is the title the file has, and `stamp` tells which saved state of it this is.
+  // `at` tells which file it is, `readonly` why that cannot be written.
+  return { id: null, title: '', named: null, stamp: null, at: null, revision: 0, notes: '', ask: null, captures: [], pages: [], readonly: null, repaired: null };
 }
 
 let doc = blankDoc();
@@ -1558,7 +1561,7 @@ function remember(color) {
 function swatch(color) {
   const button = document.createElement('button');
   button.className = 'swatch';
-  button.style.background = color;
+  button.style.backgroundColor = color; // a color only: it can never load anything
   button.title = `Color ${color}`;
   button.setAttribute('aria-label', `Color ${color}`);
   button.addEventListener('click', () => setColor(color));
@@ -1569,8 +1572,8 @@ let shownRecent = '';
 
 function refreshOptions() {
   const found = selected();
-  $('color-chip').style.background = found && found.object.color ? found.object.color : ui.color;
-  $('color2-chip').style.background = found && found.object.fill ? found.object.fill : ui.color2;
+  $('color-chip').style.backgroundColor = found && found.object.color ? found.object.color : ui.color;
+  $('color2-chip').style.backgroundColor = found && found.object.fill ? found.object.fill : ui.color2;
   $('btn-color').setAttribute('aria-pressed', String(ui.slot === 1));
   $('btn-color2').setAttribute('aria-pressed', String(ui.slot === 2));
   const kind = found ? found.object.type : ui.tool;
@@ -2395,7 +2398,7 @@ const dirty = () => changeSeq !== savedSeq;
 
 function showSaveState() {
   const state = $('save-state');
-  let text = doc.id ? 'Saved' : 'New';
+  let text = doc.revision ? 'Saved' : 'New';
   if (saving && !saveError) text = 'Saving';
   else if (conflict) text = 'Not saved';
   else if (saveError) text = 'Not saved, retrying';
@@ -2412,6 +2415,8 @@ function scheduleSave(delay) {
 
 function markDirty() {
   changeSeq += 1;
+  // The first change to a read-only sketch offers a copy, and every later one still does.
+  if (conflict || doc.readonly) showConflict(conflict || 'readonly');
   scheduleSave(800);
   showSaveState();
 }
@@ -2451,45 +2456,129 @@ async function uploadImages(sketchId, pages) {
   }
 }
 
+// The file name is the title, which may differ from what was typed.
+function showTitle() {
+  doc.title = doc.named;
+  $('title').value = doc.title;
+}
+
+const renamedOutside = (name) => toast(`The file was renamed, so this sketch is now "${name}".`);
+
+const CONFLICTS = {
+  changed: 'This sketch was changed somewhere else, so yours is not saved.',
+  gone: "This sketch's file was moved, deleted or replaced, so yours is not saved.",
+  readonly: 'This sketch cannot be written where it is, so your changes are not saved. Save a copy in Sketches.',
+};
+
+function showConflict(kind) {
+  conflict = kind;
+  clearTimeout(saveTimer);
+  $('banner-text').textContent = CONFLICTS[kind];
+  $('btn-load-newer').hidden = kind !== 'changed';
+  $('banner').hidden = false;
+  showSaveState();
+}
+
+// A save that failed, and is being tried again: a copy can be saved meanwhile.
+function showFailed(message) {
+  $('banner-text').textContent = `Not saved: ${message} It is being tried again.`;
+  $('btn-load-newer').hidden = true;
+  $('banner').hidden = false;
+}
+
+// The same file path, or the same file under another name (server: _same_place).
+function samePlace(one, other) {
+  const [path, identity] = one.split('/');
+  const [path2, identity2] = other.split('/');
+  return path === path2 || (Boolean(identity) && identity === identity2);
+}
+
 async function saveOnce() {
   const target = doc;
   const seq = changeSeq;
   const pages = copyPages(target.pages);
-  const title = target.title.trim() || 'Untitled sketch';
+  const typed = target.title;
+  const title = typed.trim() || UNTITLED;
   const notes = target.notes;
-  if (!target.id) {
-    const created = await sendJson('/api/sketches', 'POST', { title });
-    target.id = created.id;
-    target.revision = created.revision;
-    lastSaved = contentOf(created);
-    if (doc === target) window.history.replaceState(null, '', `/?sketch=${target.id}`);
+  // A new sketch makes no file until it has a page or a note.
+  if (!target.revision && !pages.length && !notes.trim()) {
+    savedSeq = seq;
+    return;
   }
+  if (!target.id) target.id = (await sendJson('/api/sketches', 'POST', {})).id;
   await uploadImages(target.id, pages);
-  const content = { title, notes, pages: namedPages(pages, target.id) };
-  const put = () => sendJson(`/api/sketches/${target.id}`, 'PUT', { ...content, revision: target.revision });
+  const content = { title, named: target.named, notes, pages: namedPages(pages, target.id) };
+  const put = () => sendJson(`/api/sketches/${target.id}`, 'PUT', { ...content, revision: target.revision, stamp: target.stamp, at: target.at });
   let answer;
   try {
-    answer = await put();
-  } catch (error) {
-    if (error.status !== 409) throw error;
-    // Not a real conflict if the server holds what was last saved here, or what is being sent
-    // now (an answer that got lost).
-    const server = await api(`/api/sketches/${target.id}`);
-    const held = contentOf(server);
-    if (held !== lastSaved && held !== contentOf(content)) {
-      if (doc === target) conflict = true;
-      throw error;
+    try {
+      answer = await put();
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      // Not a real conflict if the server holds what was last saved here, or what is being sent
+      // now (an answer that got lost).
+      const server = await api(`/api/sketches/${target.id}`);
+      const held = contentOf(server);
+      if (held !== lastSaved && held !== contentOf(content)) {
+        if (doc === target) conflict = 'changed';
+        throw error;
+      }
+      Object.assign(target, { revision: server.revision, stamp: server.stamp, at: server.at });
+      answer = await put();
     }
-    target.revision = server.revision;
-    answer = await put();
+  } catch (error) {
+    if (doc === target && (error.status === 410 || (error.status === 404 && target.revision))) conflict = 'gone';
+    throw error;
   }
-  target.revision = answer.revision;
-  if (doc === target) {
-    lastSaved = contentOf(content);
-    savedSeq = seq;
-    refreshPages();
+  const ours = title !== target.named; // the title was changed here
+  Object.assign(target, { revision: answer.revision, stamp: answer.stamp, at: answer.at || null, named: answer.title });
+  if (doc !== target) return;
+  lastSaved = contentOf({ ...content, title: answer.title });
+  savedSeq = seq;
+  window.history.replaceState(null, '', `/?sketch=${target.id}`);
+  if (!ours && answer.title !== title) renamedOutside(answer.title);
+  // Not while the title is being typed, unless the file was renamed outside.
+  if (target.title === typed && (!ours || document.activeElement !== $('title'))) showTitle();
+  refreshPages();
+}
+
+// Whether the file is still as it was, asked when the window is looked at again.
+async function checkFile() {
+  const target = doc;
+  const { revision, stamp } = target;
+  if (!revision || saving || send.busy || conflict === 'changed') return;
+  const same = () => doc === target && !saving && !send.busy && target.revision === revision && target.stamp === stamp;
+  try {
+    const found = await api(`/api/sketches/${target.id}/state`);
+    if (!same()) return;
+    if (target.at && !samePlace(target.at, found.at)) {
+      showConflict('gone'); // another file, such as a copy, is what has the ID now
+      return;
+    }
+    target.at = found.at;
+    if (found.stamp !== stamp) {
+      showConflict('changed');
+      return;
+    }
+    if (conflict === 'gone') { // it is back
+      conflict = false;
+      saveError = '';
+      $('banner').hidden = true;
+      if (dirty()) scheduleSave(0);
+      showSaveState();
+    }
+    if (found.title !== target.named) {
+      const untouched = target.title === target.named;
+      target.named = found.title;
+      lastSaved = stable({ ...JSON.parse(lastSaved), title: found.title });
+      if (untouched) showTitle();
+      renamedOutside(found.title);
+    }
+  } catch (error) {
+    if (same() && error.status === 410) showConflict('gone');
   }
 }
+window.addEventListener('focus', checkFile);
 
 // Saves until everything changed before the call is on the server.
 async function flush() {
@@ -2500,23 +2589,24 @@ async function flush() {
       await saving.catch(() => {});
       continue;
     }
-    if (conflict) throw new Error('This sketch was changed somewhere else.');
+    if (conflict) throw new Error(CONFLICTS[conflict]);
     saving = saveOnce();
     showSaveState();
     try {
       await saving;
       retryDelay = 0;
       saveError = '';
+      if (!conflict) $('banner').hidden = true;
     } catch (error) {
       if (doc !== target) return;
       saveError = error.message;
       if (conflict) {
-        $('banner-text').textContent = 'This sketch was changed somewhere else, so yours is not saved.';
-        $('banner').hidden = false;
+        showConflict(conflict);
       } else {
         if (!retryDelay) toast(`Not saved: ${error.message} Trying again.`);
         retryDelay = Math.min(retryDelay ? retryDelay * 2 : 1000, 15000);
         scheduleSave(retryDelay);
+        showFailed(error.message);
       }
       throw error;
     } finally {
@@ -2546,6 +2636,8 @@ function setDoc(next) {
   send.target = null;
   send.picked = null;
   $('banner').hidden = true;
+  $('repaired').hidden = !doc.repaired;
+  $('repaired-text').textContent = doc.repaired || '';
   $('send-result').textContent = '';
   $('paste-box').hidden = true;
   $('title').value = doc.title;
@@ -2562,11 +2654,18 @@ async function loadSketch(id) {
   const sketch = await api(`/api/sketches/${encodeURIComponent(id)}`);
   lastSaved = contentOf(sketch);
   const pages = sketch.pages || [];
-  for (const key of imageKeys(pages)) {
-    const entry = images.get(key) || addImage(key, `/api/sketches/${sketch.id}/images/${key}`, null);
+  // The window holds the pictures itself, so it can save them even if the file goes away.
+  await Promise.all([...imageKeys(pages)].map(async (key) => {
+    let entry = images.get(key);
+    if (!entry) {
+      const url = `/api/sketches/${sketch.id}/images/${key}`;
+      const response = await fetch(url);
+      const blob = response.ok ? await response.blob() : null;
+      entry = images.get(key) || addImage(key, blob ? URL.createObjectURL(blob) : url, blob);
+    }
     entry.remote[sketch.id] = key;
-  }
-  setDoc({ id: sketch.id, title: sketch.title || '', revision: sketch.revision, notes: sketch.notes || '', ask: sketch.ask || null, captures: sketch.captures || [], pages });
+  }));
+  setDoc({ id: sketch.id, title: sketch.title, named: sketch.title, stamp: sketch.stamp, at: sketch.at, readonly: sketch.readonly, repaired: sketch.repaired, revision: sketch.revision, notes: sketch.notes || '', ask: sketch.ask || null, captures: sketch.captures || [], pages });
 }
 
 // Saves before leaving the current sketch; if that fails, asks before dropping the changes.
@@ -2611,28 +2710,79 @@ $('btn-load-newer').addEventListener('click', async () => {
   }
 });
 
+const base64Of = async (entry) => {
+  const blob = entry.blob || await (await fetch(entry.url)).blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+};
+
+// For when Sketches takes nothing, such as on a full disk: a copy wherever the person chooses. Only
+// the program's own window can. The pictures go along, as nothing may be written for them either.
+async function saveElsewhere(target, title) {
+  if (!(bridge() && bridge().save_copy)) return;
+  try {
+    finishText();
+    const goal = changeSeq;
+    const pages = copyPages(target.pages);
+    const pictures = {};
+    for (const key of imageKeys(pages)) pictures[key] = await base64Of(images.get(key));
+    const found = await bridge().save_copy(bridgeToken(), { title, notes: target.notes, pages }, pictures);
+    if (found.error) await question(found.error, [['OK', true]]);
+    else if (found.file && doc === target) {
+      savedSeq = goal; // the work is safe, so the window may be closed
+      saveError = '';
+      $('banner-text').textContent = `A copy of your work is saved as ${found.file}`;
+      $('banner').hidden = false;
+      showSaveState();
+    }
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 $('btn-save-copy').addEventListener('click', async () => {
   const target = doc;
   $('btn-save-copy').disabled = true;
   try {
-    finishText();
-    const title = `${target.title.trim() || 'Untitled sketch'} (copy)`;
-    const created = await sendJson('/api/sketches', 'POST', { title });
+    while (saving) await saving.catch(() => {});
     if (doc !== target) return;
-    // Pictures are uploaded again to the new sketch by the save.
-    Object.assign(target, { id: created.id, revision: created.revision, title, ask: null, captures: [] });
-    lastSaved = contentOf(created);
+    finishText();
+    clearTimeout(saveTimer);
+    const before = {};
+    for (const key of ['id', 'revision', 'stamp', 'at', 'named', 'title', 'ask', 'captures', 'readonly']) before[key] = target[key];
+    const was = conflict;
+    const title = `${target.title.trim() || UNTITLED} (copy)`;
+    const show = () => {
+      $('title').value = target.title;
+      refreshAsk();
+      refreshCaptures();
+    };
+    // A new file, made by the save, which uploads the pictures again.
+    Object.assign(target, { id: null, revision: 0, stamp: null, at: null, named: null, title, ask: null, captures: [], readonly: null });
     conflict = false;
     saveError = '';
     $('banner').hidden = true;
-    $('title').value = title;
-    window.history.replaceState(null, '', `/?sketch=${target.id}`);
-    refreshAsk();
-    refreshCaptures();
+    show();
     markDirty();
-    await flush();
-  } catch (error) {
-    toast(error.message);
+    try {
+      await flush();
+    } catch (error) {
+      if (doc !== target) return;
+      // The copy was not made: back to the sketch as it was, which is still not saved.
+      clearTimeout(saveTimer);
+      Object.assign(target, before);
+      show();
+      conflict = was;
+      saveError = error.message;
+      if (was) showConflict(was);
+      else showFailed(error.message);
+      await saveElsewhere(target, title);
+      if (!was && doc === target && dirty()) scheduleSave(retryDelay || 1000);
+    }
   } finally {
     $('btn-save-copy').disabled = false;
   }
@@ -2650,6 +2800,11 @@ $('title').addEventListener('input', () => {
   doc.title = $('title').value;
   markDirty();
 });
+$('title').addEventListener('blur', async () => {
+  const target = doc;
+  await flush().catch(() => {});
+  if (doc === target && target.named && !dirty() && document.activeElement !== $('title')) showTitle();
+});
 $('notes').addEventListener('input', () => {
   doc.notes = $('notes').value;
   markDirty();
@@ -2657,105 +2812,30 @@ $('notes').addEventListener('input', () => {
 
 // ---------------------------------------------------------------- opening sketches
 
-async function openList() {
+// The Open window of Windows, which only the program's own window can show.
+$('btn-open').addEventListener('click', async () => {
   finishText();
-  const list = $('sketch-list');
-  list.textContent = 'Loading';
-  $('dlg-open').showModal();
+  $('btn-open').disabled = true;
   try {
-    const { sketches } = await api('/api/sketches');
-    list.textContent = sketches.length ? '' : 'No sketches yet.';
-    for (const s of sketches) {
-      const button = document.createElement('button');
-      const when = new Date(s.updated);
-      const facts = [
-        `${s.pages} page${s.pages === 1 ? '' : 's'}`,
-        s.sends ? `sent ${s.sends}` : 'not sent',
-        Number.isNaN(when.getTime()) ? '' : when.toLocaleString(),
-        s.asking ? 'Your AI is asking' : '',
-      ];
-      button.textContent = `${s.title}  -  ${facts.filter(Boolean).join(', ')}`;
-      button.addEventListener('click', async () => {
-        $('dlg-open').close();
-        if (!(await leaveSketch())) return;
-        try {
-          await loadSketch(s.id);
-        } catch (error) {
-          toast(error.message);
-        }
-      });
-      list.append(button);
-    }
+    const found = await bridge().open_sketch(bridgeToken());
+    if (found.error) await question(found.error, [['OK', true]]);
+    else if (found.id && await leaveSketch()) await loadSketch(found.id);
   } catch (error) {
-    list.textContent = error.message;
+    toast(error.message);
+  } finally {
+    $('btn-open').disabled = send.busy;
   }
-}
-
-$('btn-open').addEventListener('click', openList);
-$('btn-open-cancel').addEventListener('click', () => $('dlg-open').close());
+});
 $('btn-new').addEventListener('click', async () => {
   if (await leaveSketch()) setDoc(blankDoc());
 });
 
-// ---------------------------------------------------------------- adding pictures
+// ---------------------------------------------------------------- adding a scene
 
-let screens = [];
-const picked = new Set();
-let shotRun = 0; // Raised to abandon a rendering that is being waited for.
-
-function refreshScreenList() {
-  const search = $('screen-search').value.trim().toLowerCase();
-  $('screen-list').replaceChildren(...screens.filter((name) => name.toLowerCase().includes(search)).map((name) => {
-    const label = document.createElement('label');
-    const box = document.createElement('input');
-    box.type = 'checkbox';
-    box.checked = picked.has(name);
-    box.addEventListener('change', () => {
-      if (box.checked) picked.add(name);
-      else picked.delete(name);
-      refreshScreenButton();
-    });
-    const text = document.createElement('span');
-    text.textContent = name;
-    label.append(box, text);
-    return label;
-  }));
-}
-
-function refreshScreenButton() {
-  const busy = !$('shot-progress').hidden;
-  $('btn-render').disabled = busy || !picked.size;
-  $('btn-render').textContent = picked.size ? `Add ${picked.size} screen${picked.size === 1 ? '' : 's'}` : 'Add screens';
-}
-
-// A project is optional: without one there is only a line about choosing one. A chosen one
-// that cannot be used says why.
-async function loadScreens() {
-  try {
-    const answer = await api('/api/screens');
-    screens = answer.screens;
-    for (const id of ['screen-search', 'screen-list', 'shot-size-label', 'btn-render']) $(id).hidden = Boolean(answer.why);
-    $('no-project').hidden = !answer.why;
-    $('no-project-why').textContent = !answer.why || answer.chosen ? answer.why || ''
-      : 'Optional: screens from a project folder can be added too.';
-    refreshScreenList();
-  } catch (error) {
-    $('shot-error').textContent = `The screen list could not be read: ${error.message}`;
-  }
-}
-
-async function openAdd() {
+function openAdd() {
   finishText();
-  picked.clear();
-  shotRun += 1;
-  $('screen-search').value = '';
-  $('shot-progress').hidden = true;
-  $('shot-error').textContent = '';
-  refreshScreenList();
-  refreshScreenButton();
   $('dlg-add').showModal();
   $('btn-file').focus();
-  await loadScreens();
 }
 
 // ---------------------------------------------------------------- the window's bridge
@@ -2764,51 +2844,6 @@ async function openAdd() {
 const bridge = () => (window.pywebview && window.pywebview.api) || null;
 // What shows the window that a call comes from the page it serves.
 const bridgeToken = () => document.querySelector('meta[name="asc-token"]').content;
-
-// The command is scrolled inside the dialog, and can be run once its end has been in sight.
-function askToRun(project, command) {
-  const dialog = $('dlg-approve');
-  const box = $('approve-command');
-  const run = $('btn-approve-run');
-  if (dialog.open) return Promise.resolve(false);
-  const count = command.length - 1;
-  $('approve-project').textContent = `Project folder:\n${project}`;
-  $('approve-count').textContent = `Command: a program and ${count} argument${count === 1 ? '' : 's'}`;
-  box.textContent = JSON.stringify(command, null, 2);
-  run.disabled = true;
-  dialog.returnValue = '';
-  const check = () => {
-    if (box.scrollTop + box.clientHeight >= box.scrollHeight - 2) run.disabled = false;
-    $('approve-more').hidden = !run.disabled;
-  };
-  return new Promise((resolve) => {
-    const watch = new ResizeObserver(check);
-    box.onscroll = check;
-    dialog.addEventListener('close', () => {
-      watch.disconnect();
-      resolve(dialog.returnValue === 'run');
-    }, { once: true });
-    dialog.showModal();
-    box.scrollTop = 0;
-    watch.observe(box);
-  });
-}
-
-$('btn-approve-cancel').addEventListener('click', () => $('dlg-approve').close());
-$('btn-approve-run').addEventListener('click', () => $('dlg-approve').close('run'));
-
-// Before a project's command runs for the first time, or after it changed: the person's yes,
-// which only a click here can give.
-async function approveCommand({ project, command }) {
-  if (!bridge() || !bridge().approve) {
-    throw new Error("This project's command is not approved yet. Approve it in the program's window.");
-  }
-  const yes = await askToRun(project, command);
-  if (!yes) return false;
-  const answer = await bridge().approve(bridgeToken(), project, command);
-  if (answer.error) throw new Error(answer.error);
-  return true;
-}
 
 // ---------------------------------------------------------------- capture
 
@@ -2845,8 +2880,9 @@ function refreshCaptures() {
   }));
 }
 
-function showCaptureButtons() {
+function showBridgeButtons() {
   $('btn-capture').hidden = $('btn-add-capture').hidden = !canCapture();
+  $('btn-open').hidden = !(bridge() && bridge().open_sketch);
   refreshCaptures();
 }
 
@@ -3008,127 +3044,12 @@ for (const button of document.querySelectorAll('[data-capture]')) {
     refreshCaptureList();
   });
 }
-window.addEventListener('pywebviewready', showCaptureButtons);
-
-// ---------------------------------------------------------------- settings
-
-async function openSettings() {
-  finishText();
-  $('settings-error').textContent = '';
-  let settings;
-  try {
-    settings = await api('/api/settings');
-  } catch (error) {
-    toast(error.message);
-    return;
-  }
-  $('set-project').value = settings.project || '';
-  $('set-godot').value = settings.godot || '';
-  $('set-godot').placeholder = settings.found ? `Found: ${settings.found}` : 'Not found, choose godot.exe';
-  $('godot-settings').hidden = settings.kind !== 'godot';
-  if (settings.project) $('settings-error').textContent = settings.problem || '';
-  // Only the program's own window can show a file dialog.
-  const browse = Boolean(window.pywebview && window.pywebview.api && window.pywebview.api.browse);
-  for (const button of document.querySelectorAll('[data-browse]')) button.hidden = !browse;
-  $('dlg-settings').showModal();
-}
-
-async function saveSettings() {
-  $('settings-error').textContent = '';
-  const changes = { project: $('set-project').value.trim() || null };
-  if (!$('godot-settings').hidden) changes.godot = $('set-godot').value.trim() || null;
-  let settings;
-  try {
-    settings = await sendJson('/api/settings', 'PUT', changes);
-  } catch (error) {
-    $('settings-error').textContent = error.message;
-    return;
-  }
-  // A Godot project whose Godot cannot be found: the field for it appears, and the dialog stays.
-  if (settings.kind === 'godot' && !settings.found && $('godot-settings').hidden) {
-    $('godot-settings').hidden = false;
-    $('settings-error').textContent = 'The folder is saved. Godot was not found: choose the Godot program.';
-    return;
-  }
-  $('dlg-settings').close();
-  if ($('dlg-add').open) {
-    picked.clear();
-    refreshScreenButton();
-    await loadScreens();
-  }
-}
-
-$('btn-settings').addEventListener('click', openSettings);
-$('btn-choose-project').addEventListener('click', openSettings);
-$('btn-settings-cancel').addEventListener('click', () => $('dlg-settings').close());
-$('btn-settings-save').addEventListener('click', saveSettings);
-for (const button of document.querySelectorAll('[data-browse]')) {
-  button.addEventListener('click', async () => {
-    const found = await window.pywebview.api.browse(bridgeToken(), button.dataset.browse);
-    if (found) $(`set-${button.dataset.browse}`).value = found;
-  });
-}
-
-async function renderScreens() {
-  const run = ++shotRun;
-  const names = screens.filter((name) => picked.has(name));
-  $('shot-error').textContent = '';
-  const making = `Making ${names.length} screen${names.length === 1 ? '' : 's'}`;
-  $('shot-status').textContent = making;
-  $('shot-progress').hidden = false;
-  refreshScreenButton();
-  const started = Date.now();
-  try {
-    const { approval } = await api('/api/screens');
-    if (approval && !(await approveCommand(approval))) {
-      if (run !== shotRun) return;
-      $('shot-progress').hidden = true;
-      refreshScreenButton();
-      return;
-    }
-    if (run !== shotRun) return;
-    const { job } = await sendJson('/api/shots', 'POST', { screens: names, size: $('shot-size').value });
-    let result;
-    let failures = 0;
-    for (;;) {
-      await new Promise((resolve) => setTimeout(resolve, 800));
-      if (run !== shotRun) return;
-      try {
-        result = await api(`/api/shots/${encodeURIComponent(job)}`);
-        failures = 0;
-      } catch (error) {
-        failures += 1;
-        if (failures > 5) throw error;
-        continue;
-      }
-      if (result.state !== 'running') break;
-      $('shot-status').textContent = `${making}, ${Math.round((Date.now() - started) / 1000)} s`;
-    }
-    if (result.state === 'failed') throw new Error(result.error || 'Rendering failed.');
-    const blobs = [];
-    for (const image of result.images) {
-      const response = await fetch(image.url);
-      if (!response.ok) throw new Error(`The picture of ${image.name} could not be read.`);
-      blobs.push(await response.blob());
-    }
-    if (run !== shotRun) return;
-    $('dlg-add').close();
-    await addPictures(blobs, result.images.map((image) => image.name));
-  } catch (error) {
-    if (run !== shotRun) return;
-    $('shot-error').textContent = error.status === 409 ? 'Another rendering is still running. Try again in a moment.' : error.message;
-    $('shot-progress').hidden = true;
-    refreshScreenButton();
-  }
-}
+window.addEventListener('pywebviewready', showBridgeButtons);
 
 $('btn-add').addEventListener('click', openAdd);
 $('empty-add').addEventListener('click', openAdd);
 $('empty-blank').addEventListener('click', addBlankPage);
-$('screen-search').addEventListener('input', refreshScreenList);
-$('btn-render').addEventListener('click', renderScreens);
 $('btn-add-cancel').addEventListener('click', () => $('dlg-add').close());
-$('dlg-add').addEventListener('close', () => { shotRun += 1; });
 $('btn-blank').addEventListener('click', () => {
   $('dlg-add').close();
   addBlankPage();
@@ -3175,7 +3096,7 @@ document.addEventListener('paste', async (event) => {
 // A link or text dropped anywhere else would take the window to it: only text fields keep the drop.
 const takesText = (target) => {
   const at = target instanceof Element ? target : target.parentElement;
-  return Boolean(at && at.closest('textarea, input:not([type]), input[type="text"], input[type="search"]'));
+  return Boolean(at && at.closest('textarea, input:not([type]), input[type="text"]'));
 };
 window.addEventListener('dragover', (event) => {
   const files = event.dataTransfer.types.includes('Files');
@@ -3331,7 +3252,7 @@ async function sendSketch(ticked) {
   const notes = sketch.notes;
   const choice = sketch.ask ? send.choice : null;
   if (!chosen.length && !(sketch.ask && (choice || notes.trim()))) {
-    $('send-result').textContent = sketch.ask ? 'Choose an answer or write an overall note first.' : 'Add a picture first.';
+    $('send-result').textContent = sketch.ask ? 'Choose an answer or write an overall note first.' : 'Add a scene first.';
     return;
   }
   send.busy = true;
@@ -3374,11 +3295,11 @@ async function sendSketch(ticked) {
     // anywhere else is not adopted, or the next save would overwrite that work.
     if (answer.answered_now) {
       if (sketch.ask) sketch.ask.answered = true;
-      if (answer.revision === sketch.revision + 1) sketch.revision = answer.revision;
+      if (answer.revision === sketch.revision + 1) Object.assign(sketch, { revision: answer.revision, stamp: answer.stamp, at: answer.at });
     }
     if (doc === sketch && chosen.length) {
       chosen.forEach((p, i) => markSent(p.id, { tick: null, sent: { send: answer.send, print: prints[i] } }));
-      markDirty();
+      if (!sketch.readonly) markDirty(); // sent marks alone are no reason to ask for a copy
     }
   } catch (error) {
     $('send-result').textContent = `Not sent: ${error.message}`;
@@ -3572,6 +3493,31 @@ window.addEventListener('blur', releaseSpace);
 
 // ---------------------------------------------------------------- start
 
+$('btn-repaired-ok').addEventListener('click', () => { $('repaired').hidden = true; });
+$('dlg-converting').addEventListener('cancel', (event) => event.preventDefault());
+
+// Waits, saying how far it is, while the sketches of an earlier version are converted.
+async function waitForConversion() {
+  const dialog = $('dlg-converting');
+  for (;;) {
+    const { converting } = await api('/api/converting');
+    if (!converting) break;
+    $('converting-text').textContent = `Converting your sketches, ${Math.min(converting.done + 1, converting.total)} of ${converting.total}`;
+    if (!dialog.open) dialog.showModal();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  if (dialog.open) dialog.close();
+}
+
+// What an earlier version's sketches could not be converted, said once.
+async function showNotices() {
+  const { notices } = await api('/api/notices');
+  if (!notices.length) return;
+  const text = `Not all sketches of the earlier version could be converted. They are still where they were.\n\n${notices.join('\n\n')}`;
+  await question(text, [['OK', true]]);
+  await sendJson('/api/notices', 'POST', {});
+}
+
 async function start() {
   $('quick').replaceChildren(...QUICK_COLORS.map(swatch));
   $('ui-size').value = String(ui.uiSize);
@@ -3588,14 +3534,15 @@ async function start() {
   showSaveState();
   refreshSend();
   pollListeners();
-  showCaptureButtons(); // if the window's bridge was there before this ran
+  showBridgeButtons(); // if the window's bridge was there before this ran
   const id = new URLSearchParams(window.location.search).get('sketch');
-  if (!id) return;
   try {
-    await loadSketch(id);
+    await waitForConversion();
+    if (id) await loadSketch(id);
   } catch (error) {
     toast(`That sketch could not be opened: ${error.message}`);
   }
+  showNotices().catch((error) => toast(error.message));
 }
 
 start();

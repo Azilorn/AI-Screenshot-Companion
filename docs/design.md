@@ -1,16 +1,17 @@
 # AI-Screenshot-Companion: design
 
-The technical contract. AI-Screenshot-Companion is a Windows program for drawing on screenshots and passing the result to an AI agent, which can also open it to ask a question that is easier to answer by drawing. One saved drawing is called "a sketch". Optionally it can draw the screens of a Godot project into a sketch. What is sent goes to whichever AI the person uses.
+The technical contract. AI-Screenshot-Companion is a Windows program for drawing on screenshots and passing the result to an AI agent, which can also open it to ask a question that is easier to answer by drawing. One saved drawing is called "a sketch". It works with any program: the window captures windows and screens, and a project folder can say how to make pictures of its screens. What is sent goes to whichever AI the person uses.
 
 AI-Screenshot-Companion.exe shows a local page in its own window. The page is Python standard library and plain JavaScript, so from source `python server.py` also serves it to a browser; only building the program needs packages (`requirements.txt`). The page loads nothing from the internet.
 
 | File | Holds |
 |---|---|
 | `store.py` | Sketches and settings on disk: the only code that reads or writes the data folder |
-| `server.py` | Web server on 127.0.0.1, port from `PORT`, default 8766 |
+| `server.py` | Web server on 127.0.0.1 and [::1], port from `PORT`, default 8766 |
 | `companion.py` | Commands for the AI and the installer: `ai-screenshot-companion-cli.exe` when installed |
 | `index.html`, `style.css`, `app.js` | The page |
 | `app.py` | AI-Screenshot-Companion.exe: the window |
+| `capture.py` | Pictures of windows and screens, for the window |
 | `control.py` | Talking to a running window, for `companion.py` and a second start; shutting down |
 | `build.py`, `companion.spec`, `requirements.txt` | Building the programs and the installer |
 | `installer.iss` | The installer and uninstaller (Inno Setup 6) |
@@ -29,6 +30,7 @@ AI-Screenshot-Companion Files/
   sketches/<id>/sent/<n>/        one folder per send: brief.md, send.json, <page>-drawn.png, <page>-original.png
   listeners/<id>.json            sessions waiting for a sketch; touched every second, stale after 5 seconds
   settings.json                  {"project": "<folder>" or null, "godot": "<exe>" or null}
+  approvals.json                 {"<project folder>": [the approved command]}; only the window writes it
   app-<port>.json                the open window's process ID and control port
   window.json                    the window's size, position and whether it is maximized
   webview/                       the window's browser storage: colors, sizes, panel choice
@@ -48,6 +50,7 @@ IDs match `^[a-z0-9-]{1,40}$`; image files match `^[0-9a-f]{16}\.(png|jpg|webp)$
   "revision": 3,
   "notes": "the overall note, for the whole set",
   "ask": null,
+  "captures": [{"id": "c1", "text": "the error message"}],
   "pages": [
     {"id": "p1", "name": "shop", "width": 1280, "height": 720,
      "note": "the note for this screenshot", "tick": null, "sent": null,
@@ -58,6 +61,7 @@ IDs match `^[a-z0-9-]{1,40}$`; image files match `^[0-9a-f]{16}\.(png|jpg|webp)$
   ]
 }
 ```
+- `captures` is only there when an AI asked for captures. A page made with the button of one of them has `"capture": "c1"`.
 - `ask` is null, or `{"question": "...", "choices": ["..."], "answered": false}` when an AI made the sketch.
 - A page is one screenshot under review. `note`, `tick` and `sent` may be missing in older sketches: "", null and null.
   - `tick`: whether Send ticked includes it. true or false when set by hand, null for automatic: ticked if it is marked or has a note, and is not already sent unchanged. Goes back to null once sent.
@@ -81,10 +85,10 @@ All bodies and answers are JSON unless noted. Errors are `{"error": "..."}` with
 | Route | Does |
 |---|---|
 | `GET /`, `/app.js`, `/style.css` | The page. `/?sketch=<id>` opens that sketch |
-| `GET /api/screens` | `{"screens": ["menu", ...]}` from the chosen project; `{"screens": [], "why": "...", "chosen": false}` if there is none or it cannot be used; `chosen` says whether one is set |
-| `GET /api/settings` | `{"project", "godot", "found": "<the Godot that would run>" or null, "problem": "why no screens" or null}` |
+| `GET /api/screens` | `{"screens": ["menu", ...]}` from the chosen project, plus `"approval": {"project", "command"}` while its command is not approved; `{"screens": [], "why": "...", "chosen": false}` if there is none or it cannot be used; `chosen` says whether one is set |
+| `GET /api/settings` | `{"project", "godot", "kind": "file", "godot" or null, "found": "<the Godot that would run>" or null, "problem": "why no screens" or null}` |
 | `PUT /api/settings` `{"project"?, "godot"?}` | Changes those given (a full path, or null to clear) and answers like GET. 400, changing nothing, if a path cannot be used |
-| `POST /api/shots` `{"screens": [...], "size": "1920x1080"}` | `size` is optional: 1280x720 (default), 1920x1080, 2560x1440 or 3840x2160. Starts rendering, one job at a time (409 if busy): `{"job": "..."}`. The previous job and its pictures are deleted |
+| `POST /api/shots` `{"screens": [...], "size": "1920x1080"}` | `size` is optional: 1280x720 (default), 1920x1080, 2560x1440 or 3840x2160. Starts rendering, one job at a time (409 if busy; 403, running nothing, if the project's command is not approved): `{"job": "..."}`. The previous job and its pictures are deleted |
 | `GET /api/shots/<job>` | `{"state": "running" \| "done" \| "failed", "error": "", "images": [{"name": "shop", "url": "/api/shots/<job>/shop.png"}]}` |
 | `GET /api/shots/<job>/<name>.png` | The picture |
 | `GET /api/sketches` | `{"sketches": [{"id", "title", "updated", "pages": 2, "sends": 1, "asking": true}]}`, newest first |
@@ -117,7 +121,7 @@ A page's `marked` is true if a visible layer has objects, or a visible layer oth
 
 An unmarked page with an original needs no `drawn` (`null`), and any given is dropped.
 
-`brief.md` holds the title, target, question and choice if any, then a numbered section for each screenshot (`## 1 of 3: shop`) with its note directly above the absolute paths of its pictures and its layer names, then the overall note. A screenshot with pins also has, directly after the note:
+`brief.md` holds the title, target, question and choice if any, then a numbered section for each screenshot (`## 1 of 3: shop`). A screenshot that answers a capture request starts with `Answers your capture request:` and the request, quoted; the server reads which from the saved sketch. Each section has its note directly above the absolute paths of its pictures and its layer names, then the overall note. A screenshot with pins also has, directly after the note:
 
 ```
 Picture size: 1280x720
@@ -167,16 +171,56 @@ The installed program makes the same move when it starts, for anyone who missed 
 A folder counts as Sketch's only if it holds a `sketches\<id>\sketch.json`, or a `settings.json` with no other keys than Sketch's beside a `window.json` or `app-<port>.json`. Any other folder of that name is left alone without a word.
 
 ## The window
-- It serves the page on port 8766 (or `PORT`) and shows `http://localhost:<port>/`. If a server of this program for the same data folder already answers there, it uses that one, so the page files and routes are then that server's. If another program holds the port, or an AI-Screenshot-Companion with another data folder (such as another Windows user's), it says so; `open` says the same, and `status` and `close` add it to "AI-Screenshot-Companion is not open".
+- It serves the page on port 8766 (or `PORT`) and shows `http://localhost:<port>/`. If a server of this program for the same data folder already answers there, it uses that one, so the page files and routes are then that server's. It listens on both addresses `localhost` stands for, 127.0.0.1 and [::1], so that nothing else can answer the page's address, and goes on with the first alone only where there is no IPv6. If another program holds the port on either, or an AI-Screenshot-Companion with another data folder (such as another Windows user's), it says so; `open` says the same, and `status` and `close` add it to "AI-Screenshot-Companion is not open".
 - One instance for each data folder and port. A second start (`AI-Screenshot-Companion.exe --sketch ID`) hands its sketch to the first, which comes to the front.
 - The window also listens on a port of its own, written to `app-<port>.json`, for the open and close commands.
+- The window never leaves its page: every navigation of the main frame elsewhere is cancelled, a web link then opening in the browser. The page also refuses drops other than files, except text into a text field.
 - The X saves first. If saving fails, the window stays open and says why. Closing or changing sketch waits for a running send, so its sent marks are saved, and fails the same way after 15 seconds.
 - The window starts at 80% of the screen (at least 380x500), remembers where it was, and comes back on screen if that monitor is gone.
 - Copy and Export PNG work in the window. Reading the clipboard is allowed for its own address only.
-- A render's Godot runs without a console window, and is ended with everything it started when it is cancelled, times out or the program closes. A forced kill of the program skips that.
+- A render's programs run without a console window. A Windows job object holds each with everything it starts, and ends them all when it finishes, is cancelled, times out or the program ends, however it ends. One whose output passes 50 MB is stopped; only the last 64 KB of output is read back.
 
-## Godot project
-Optional. Settings (top bar, or `ai-screenshot-companion-cli settings`) holds two paths. A project counts if it has `project.godot` and a `tools/screenshots.gd` with a `SCREENS` array; that script is read from the project when used. Godot is the setting, else the `GODOT` variable, else `godot` on PATH. The Browse buttons are there in the program's window. Without a project, pictures still come from files, the clipboard and blank pages.
+## Capture
+Only in the program's window: a **Capture** button beside Add picture, also inside that dialog. A plain browser has no button.
+
+- **Window:** the open windows with title, program name and a small preview. **Screen:** each monitor, or all of them as one picture (black where there is no monitor). **Area:** a monitor is frozen, the window comes back, and a rectangle is dragged on the frozen picture. A delay of 0, 3 or 5 seconds gives time to open a menu. A window's own menus are separate windows, so Window leaves them out: use Screen or Area.
+- The picture becomes a new page in real pixels, named after the window's program and the first free number ("Edge 1"), or "Screen 1", "All screens". The title is shown in the list only: a web page can choose it, so it goes into no page, file or brief. The person can rename the page. Undo or Delete removes it.
+- The window is hidden for the capture and always comes back, also after an error. It and the windows of its own process are never listed.
+- A window that does not answer an empty message within a second is refused with "That window is not responding". Each capture, and finding the windows, runs on a thread of its own and is given up after 10 seconds. The list's previews are drawn side by side and have 4 seconds together: a slower window has none. Windows are moved with `SWP_ASYNCWINDOWPOS`, so their program is never waited for.
+- Left out of the list: minimised, tool, cloaked and untitled windows, and the desktop shell. At most 100 are listed, the front one first.
+- A window is asked to draw itself (`PrintWindow` with `PW_RENDERFULLCONTENT`), which works where it is covered. If its contents come out black, or it is drawn for another scaling than its monitor's, it is brought to the front and the screen is copied; if another program's window is still over it, nothing is added. A layered click-through overlay over it counts too, unless it says it is fully transparent; one that does not overlap it never does. If the contents are still black, or the window has asked Windows to keep it out of pictures, nothing is added and the person is told. So a window that really is all black cannot be captured this way.
+- Pictures, previews and titles stay in memory. Nothing of them reaches the disk or `app.log` until the person adds the picture, which then is saved with the sketch like any other.
+- Capture is a function the window gives its own page (as Browse is). No route and no command takes a picture, and the window offers none of its functions (capture, approval, Browse) when another process serves the page. Each call must also bring a random token that only this process puts into the page it serves, and come while the page is at its address.
+
+An AI can only ask: `--capture "what to capture"` (up to 4, each at most 20000 characters) on `new` and `ask`. With no `--screen` or `--image` the sketch then starts with no page. Above the canvas each request shows as "Your AI asks for a capture: ..." with a button that opens the capture dialog. The person picks, may draw, and presses Send as usual.
+
+## Project folder
+Optional. Settings (top bar, or `ai-screenshot-companion-cli settings --project`) holds it. Its screens can be added as pictures in one of two ways; without a project, pictures come from capture, files, the clipboard and blank pages.
+
+- **`companion-screens.json`** in the folder, for any program. It comes first if the folder is also a Godot project.
+- **Godot:** `project.godot` and a `tools/screenshots.gd` with a `SCREENS` array, read from the project when used. The settings also hold the Godot program, whose field shows only for a Godot project; Godot is the setting, else the `GODOT` variable, else `godot` on PATH.
+
+### companion-screens.json
+```json
+{"screens": ["home", "settings-page"],
+ "command": ["node", "tools/shot.js", "{name}", "{out}", "{width}", "{height}"],
+ "seconds": 60}
+```
+Examples are in `docs/examples/`. It is checked strictly: at most 256 KB, a JSON object (a byte order mark is allowed) with these keys only.
+
+- `screens`: 1 to 500 different names of letters, digits, `_` and `-`, at most 60 characters.
+- `command`: 1 to 40 texts, each one line of printable characters, at most 2000. The first is the program; the others may use `{name}`, `{out}` (the full path of the PNG to write, in a temporary folder outside the project), `{width}`, `{height}` and `{project}` (the program only `{project}`). Any other `{word}` is refused, and `{out}` must be there.
+- `seconds`: 1 to 600 for each screen, 60 if left out.
+
+It is run once for each screen, one after the other, in the project folder, without a console window. A run that ends with anything but 0, takes too long, or leaves no whole PNG of at most 32 MB fails the job with the last lines of its output. A program named without a folder is looked for only in the full-path folders of PATH, never in the current or project folder; one with a folder is taken from the project. The command also runs with `NoDefaultCurrentDirectoryInExePath=1`, so that a batch file's bare `node` is not taken from the project folder. It must be a `.exe`, `.com`, `.bat` or `.cmd`. Nothing goes through a shell, except that Windows runs a `.bat` or `.cmd` (such as `npx`) with `cmd.exe`: every part is then quoted, and the run is refused if any part, the program's path included, holds one of `& | < > ^ % ! " ( )` or a line break. A temporary folder or user name with such a character therefore cannot use a batch file.
+
+### Approval
+The command is someone else's choice of what runs on this computer, so before it first runs the window shows the project folder, how many arguments there are and the exact command, and asks "Run this command to make the pictures?". A long command scrolls inside the dialog, starting at its top, and "Run this command" works only once its end has been in sight. Only that click approves, through the window's bridge; no route, setting or command can. It is stored in `approvals.json` with the folder's path and the command. A changed command, or another folder, asks again. Without approval everything that would render refuses (also `new` and `ask` with `--screen`, and `--project`) and says to approve it in the window: choose the folder in Settings, then add a screen.
+
+It does **not** protect against:
+- changes to the scripts and programs the command runs, or to what `npx` and the like find: only the command's text and folder are compared, so approving means trusting that folder;
+- programs that already run as the user, which can edit `approvals.json`, click in the window, or capture and run things themselves. That includes an AI agent with a shell or control of the screen;
+- the Godot way, which asks nothing: it runs the project's `tools/screenshots.gd` with the Godot program in the settings.
 
 ## Sizes and scaling
 The interface grows with the window: factor = (smaller of width/1600 and height/900) to the power 0.75, kept between 1 and 2.5, in CSS pixels, times the "Interface" setting in the status bar (80 to 200%; Ctrl+plus, Ctrl+minus, Ctrl+0 for 100%). Sizes in `style.css` are rem. The canvas is drawn at device pixels.
@@ -196,8 +240,8 @@ Installed: `"%LOCALAPPDATA%\Programs\AI-Screenshot-Companion\ai-screenshot-compa
 
 | Command | Does |
 |---|---|
-| `ask --title T --question Q [--choice C]... [--screen NAME [--note TEXT]]... [--image PATH [--note TEXT]]... [--size WxH] [--project PATH]` | Makes a sketch with one page per picture (one blank 1280x720 page if none), and prints its ID and its page address |
-| `new --title T [--screen NAME [--note TEXT]]... [--image PATH [--note TEXT]]... [--size WxH] [--project PATH]` | The same, without a question |
+| `ask --title T --question Q [--choice C]... [--screen NAME [--note TEXT]]... [--image PATH [--note TEXT]]... [--capture TEXT]... [--size WxH] [--project PATH]` | Makes a sketch with one page per picture (one blank 1280x720 page if none), and prints its ID and its page address |
+| `new --title T [--screen NAME [--note TEXT]]... [--image PATH [--note TEXT]]... [--capture TEXT]... [--size WxH] [--project PATH]` | The same, without a question |
 | `wait --label L [--sketch ID] [--minutes N]` | Listens until a sketch is sent to it, prints its `brief.md` and exits 0. Exits 3 after N minutes, default 240. Exits 4, printing "AI-Screenshot-Companion was closed for an update", if `shutdown` removes its listener file. With `--sketch` it takes only that sketch |
 | `open [ID]` | Starts the AI-Screenshot-Companion.exe beside it, or switches the open one to that sketch after saving. Returns when it is ready |
 | `close` | Saves and closes the window. Fails, leaving it open, if it cannot save |
@@ -221,6 +265,6 @@ A send goes only to the listener it names, so two sessions never both act on it.
 On Ctrl+C or SIGTERM it kills a running render and deletes its temporary folders. A forced kill (any kill from another program on Windows) skips that, so at startup it removes `sketch-shot-*` temporary folders older than an hour.
 
 ## Request safety
-Listens on 127.0.0.1 only. Refuses any request whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>`, and any POST or PUT whose `Origin` is something else or whose `Content-Type` is not the one the route expects. JSON bodies are limited to 32 MB. Screen names are checked against the list from `tools/screenshots.gd` before Godot is started, and never go through a shell.
+Listens on 127.0.0.1 and [::1] only (the window's control port on 127.0.0.1 only). Refuses any request whose `Host` is not `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`, and any POST or PUT whose `Origin` is something else or whose `Content-Type` is not the one the route expects. JSON bodies are limited to 32 MB. Screen names are checked against the project's list before anything is started, and never go through a shell (see Project folder for batch files).
 
-The settings name a program and a project that rendering runs. Web pages cannot change them (the checks above), but any program on this computer that can reach the port can, as it can use every route.
+The settings name a program and a project that rendering runs. Web pages cannot change them (the checks above), but any program on this computer that can reach the port can, as it can use every route. It cannot approve a project's command or take a picture.

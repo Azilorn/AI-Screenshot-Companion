@@ -4,6 +4,7 @@ lists the routes.
 Run: python server.py   (port from PORT, default 8766)
 """
 
+import errno
 import json
 import os
 import secrets
@@ -35,6 +36,10 @@ MAX_DRAIN = 2 * store.MAX_BYTES
 CHUNK = 64 * 1024
 SHOT_PREFIX = "sketch-shot-"
 STALE_SHOT_SECONDS = 3600
+# Where the window's own server puts the token its bridge asks for (app.py).
+TOKEN_PLACE = b'<meta name="asc-token" content="">'
+# What says that there is no IPv6 here, rather than that the port is taken. The numbers are Windows'.
+NO_IPV6 = {errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, 10047, 10049}
 
 
 def clear_stale_shots(temp: Path) -> None:
@@ -47,17 +52,9 @@ def clear_stale_shots(temp: Path) -> None:
             continue
 
 
-class SketchServer(ThreadingHTTPServer):
+class _Server(ThreadingHTTPServer):
     # On Windows, address reuse would let a second server share the port.
     allow_reuse_address = os.name != "nt"
-
-    def __init__(self, address, sketches: store.Store, app=None) -> None:
-        super().__init__(address, Handler)
-        self.sketches = sketches
-        self.app = app  # the desktop window (app.py), on its control server only
-        self.jobs: dict[str, dict] = {}
-        self.jobs_lock = threading.Lock()
-        self.closing = False
 
     def server_bind(self) -> None:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -67,8 +64,57 @@ class SketchServer(ThreadingHTTPServer):
     def handle_error(self, request, client_address) -> None:
         pass  # a client that disconnects early is not worth a traceback
 
+
+class _Ipv6(_Server):
+    """A SketchServer's second socket, on [::1]: every request is answered as the first one's."""
+    address_family = socket.AF_INET6
+
+    def __init__(self, main: "SketchServer") -> None:
+        self.main = main
+        super().__init__(("::1", main.server_address[1]), Handler)
+
+    def finish_request(self, request, client_address) -> None:
+        Handler(request, client_address, self.main)
+
+
+class SketchServer(_Server):
+    """`both` also listens on [::1], the other address localhost stands for, so that no other program
+    can answer the page's address. OSError if that is taken."""
+    six = None
+    six_serving = False
+
+    def __init__(self, address, sketches: store.Store, app=None, both: bool = False,
+                 token: str = "") -> None:
+        super().__init__(address, Handler)
+        self.token = token
+        self.sketches = sketches
+        self.app = app  # the desktop window (app.py), on its control server only
+        self.jobs: dict[str, dict] = {}
+        self.jobs_lock = threading.Lock()
+        self.closing = False
+        if both:
+            try:
+                self.six = _Ipv6(self)
+            except OSError as problem:
+                if not NO_IPV6 & {problem.errno, getattr(problem, "winerror", None)}:
+                    self.server_close()
+                    raise
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        if self.six:
+            self.six_serving = True
+            threading.Thread(target=self.six.serve_forever, args=(poll_interval,), daemon=True).start()
+        super().serve_forever(poll_interval)
+
+    def shutdown(self) -> None:
+        super().shutdown()  # first: once it returns, the second has been started if it will be
+        if self.six_serving:
+            self.six.shutdown()
+
     def server_close(self) -> None:
         super().server_close()
+        if self.six:
+            self.six.server_close()
         if not hasattr(self, "jobs"):
             return  # binding failed
         with self.jobs_lock:
@@ -87,6 +133,8 @@ class SketchServer(ThreadingHTTPServer):
         project, godot = self.sketches.project(), self.sketches.godot()
         names = store.check_screens(names, project)
         size = store.check_size(size)
+        if self.sketches.approval_needed(project):
+            raise store.not_approved(project)
         with self.jobs_lock:
             if any(job["state"] == "running" for job in self.jobs.values()):
                 raise store.StoreError("Screenshots are already being taken", 409)
@@ -109,7 +157,8 @@ class SketchServer(ThreadingHTTPServer):
                     store.kill_tree(process)
 
         try:
-            job["shots"] = dict(store.render(names, job["folder"], project, godot, started, size))
+            job["shots"] = dict(store.render(names, job["folder"], project, godot, started, size,
+                                             approved=self.sketches.approved(project)))
             job["state"] = "done"
         except Exception as exc:
             job["error"] = str(exc)
@@ -124,7 +173,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def allowed_hosts(self) -> list[str]:
         port = self.server.server_address[1]
-        return [f"127.0.0.1:{port}", f"localhost:{port}"]
+        return [f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"]
 
     def check_host(self) -> None:
         hosts = self.headers.get_all("Host", [])
@@ -177,10 +226,16 @@ class Handler(BaseHTTPRequestHandler):
                     body = (PAGE_DIR / name).read_bytes()
                 except FileNotFoundError:
                     raise store.StoreError("Not found", 404) from None
+                if path == "/" and self.server.token:
+                    body = body.replace(TOKEN_PLACE, TOKEN_PLACE[:-2] + self.server.token.encode() + b'">')
                 self.send(200, content_type, body)
             case ["api", "screens"]:
                 try:
-                    self.send_json({"screens": store.screen_names(sketches.project())})
+                    project = sketches.project()
+                    found = {"screens": store.screen_names(project)}
+                    if waiting := sketches.approval_needed(project):
+                        found["approval"] = waiting  # shown by the window, which alone can approve
+                    self.send_json(found)
                 except store.StoreError as problem:
                     self.send_json({"screens": [], "why": str(problem),
                                     "chosen": bool(sketches.settings()["project"])})
@@ -223,7 +278,9 @@ class Handler(BaseHTTPRequestHandler):
             sketches.project()
         except store.StoreError as exc:
             problem = str(exc)
-        self.send_json({**settings, "found": shutil.which(sketches.godot()), "problem": problem})
+        kind = store.project_kind(settings["project"]) if settings["project"] else None
+        self.send_json({**settings, "kind": kind, "found": shutil.which(sketches.godot()),
+                        "problem": problem})
 
     def job(self, job_id: str) -> dict:
         job = self.server.jobs.get(job_id)
@@ -327,7 +384,7 @@ def main() -> int:
     try:
         store.move_old_data()
         port = store.port()
-        server = SketchServer(("127.0.0.1", port), store.Store())
+        server = SketchServer(("127.0.0.1", port), store.Store(), both=True)
     except store.StoreError as exc:
         print(exc, file=sys.stderr)
         return 1

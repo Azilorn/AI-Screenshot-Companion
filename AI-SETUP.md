@@ -16,6 +16,7 @@ Say this in your own words before downloading:
 - The code was written by AI and has had no independent human review or security audit.
 - The installer is not signed, so Windows may warn about an unknown publisher.
 - It installs for their user only, without administrator rights, and comes with no warranty.
+- It can capture windows and screens, only when they press Capture.
 - Pictures and notes they send will be read by you, so your provider's terms and privacy policy apply.
 
 ## 3. Download and check it (Ask)
@@ -81,14 +82,19 @@ If the agent has no skills, replace "used through the skill" with the path of th
 
 If the instruction file is shared through git, say that the note will reach everyone who uses the project, including people who have not installed the program.
 
-## 8. Report back
+## 8. Let the project make its own pictures (optional, Ask)
+Offer this only if the project already has a way to take screenshots by command, or the person asks for one. Otherwise the **Capture** button is enough.
+
+Add a `companion-screens.json` to the project folder. The format and two examples are in [docs/examples](https://github.com/Azilorn/AI-Screenshot-Companion/tree/main/docs/examples). Show the person the file first. They choose the folder in Settings and approve the command in the window. Only they can approve it: do not edit the program's settings file.
+
+## 9. Report back
 Say what was installed and where, which files you added or changed, and how to undo it.
 
 ## Removing it
 Ask first, and do only the parts they want:
 1. **Program:** the person opens Settings > Apps > Installed apps, and uninstalls AI-Screenshot-Companion. Their sketches are kept unless they tick the box, which sends them to the Recycle Bin.
 2. **Skill:** delete the `ai-screenshot-companion` folder you added in step 6.
-3. **Project note:** remove the section you added in step 7, and nothing else.
+3. **Project note:** remove the section you added in step 7, and the `companion-screens.json` from step 8 if you made it, and nothing else.
 4. **Download:** delete the two files from step 3, and their folder only if it is then empty.
 
 Never delete `Documents\AI-Screenshot-Companion Files` yourself: it holds the person's sketches.

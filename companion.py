@@ -31,15 +31,15 @@ def pictures(wanted: list[tuple[str, str, str | None]], sketches: store.Store,
     for kind, value, _ in wanted:
         if kind == "image":
             data = Path(value).read_bytes()
-            store.image_size(data)  # refuse a bad file before spending time on Godot
+            store.image_size(data)  # refuse a bad file before spending time on rendering
             files[value] = (Path(value).stem, data)
     screens = [value for kind, value, _ in wanted if kind == "screen"]
     if screens:
         project = sketches.project(project and os.path.abspath(project))
-        with tempfile.TemporaryDirectory(prefix="sketch-shot-") as folder:
+        with tempfile.TemporaryDirectory(prefix="sketch-shot-", ignore_cleanup_errors=True) as folder:
             shots = {name: (name, path.read_bytes())
-                     for name, path in store.render(screens, Path(folder), project,
-                                                      sketches.godot(), size=size)}
+                     for name, path in store.render(screens, Path(folder), project, sketches.godot(),
+                                                    size=size, approved=sketches.approved(project))}
     return [(*(shots if kind == "screen" else files)[value], note) for kind, value, note in wanted]
 
 
@@ -105,7 +105,9 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         for kind in ("screen", "image", "note"):
             command.add_argument(f"--{kind}", action=Picture, const=kind, dest="pictures", default=[])
         command.add_argument("--size", choices=store.SHOT_SIZES, default=store.SHOT_SIZES[0])
-        command.add_argument("--project", help="draw screens from this Godot project, this once")
+        command.add_argument("--project", help="draw screens from this project folder, this once")
+        command.add_argument("--capture", action="append", default=[], metavar="WHAT",
+                             help=f"ask the person to capture something, up to {store.MOST_CAPTURES}")
     command = commands.add_parser("wait")
     command.add_argument("--label", required=True)
     command.add_argument("--sketch")
@@ -132,8 +134,12 @@ def run(args: argparse.Namespace, sketches: store.Store) -> int:
         if args.command == "ask":
             ask = {"question": args.question, "choices": args.choice, "answered": False}
         port = store.port()
-        sketch = sketches.create(args.title, ask, pictures(args.pictures, sketches, args.size,
-                                                              args.project))
+        if len(args.capture) > store.MOST_CAPTURES:  # before spending time on rendering
+            raise store.StoreError(f"Ask for at most {store.MOST_CAPTURES} captures")
+        shots = pictures(args.pictures, sketches, args.size, args.project)
+        # A request for a capture needs no blank page to start from.
+        sketch = sketches.create(args.title, ask, None if args.capture and not shots else shots,
+                                 args.capture)
         print(f"{sketch['id']}\nhttp://127.0.0.1:{port}/?sketch={sketch['id']}")
     elif args.command == "open":
         print(control.open_window(sketches, store.port(), args.id))
@@ -146,8 +152,18 @@ def run(args: argparse.Namespace, sketches: store.Store) -> int:
                    for key in store.SETTINGS if (value := getattr(args, key)) is not None}
         settings = sketches.set_settings(changes) if changes else sketches.settings()
         print(f"Data folder: {sketches.root}")
-        print(f"Godot project: {settings['project'] or '(none)'}")
-        print(f"Godot program: {settings['godot'] or '(not set, using ' + sketches.godot() + ')'}")
+        project = settings["project"]
+        kind = store.project_kind(project) if project else None
+        how = {"file": f" (screens from its {store.SCREENS_FILE})", "godot": " (Godot)"}.get(kind, "")
+        print(f"Project folder: {project or '(none)'}{how}")
+        if kind == "file":
+            try:
+                if sketches.approval_needed(Path(project)):
+                    print("Its command is not approved yet: approve it in the window.")
+            except store.StoreError as problem:
+                print(problem)
+        else:
+            print(f"Godot program: {settings['godot'] or '(not set, using ' + sketches.godot() + ')'}")
         if left := store.move_old_data(0):
             print(f"Old data folder, left alone and not used: {left}")
     elif args.command == "move-data":

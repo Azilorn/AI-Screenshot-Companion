@@ -70,7 +70,7 @@ const ui = {
 };
 
 function blankDoc() {
-  return { id: null, title: '', revision: 0, notes: '', ask: null, pages: [] };
+  return { id: null, title: '', revision: 0, notes: '', ask: null, captures: [], pages: [] };
 }
 
 let doc = blankDoc();
@@ -1627,10 +1627,12 @@ function setHsv(next) {
   setColor(rgbToHex(hsvToRgb(hsv)), true);
 }
 
-function dragArea(element, apply) {
+// Press and drag on an element: `apply` gets the place as shares of its width and height, `done`
+// runs on letting go.
+function dragArea(element, apply, done) {
   const move = (event) => {
     const rect = element.getBoundingClientRect();
-    apply(clamp((event.clientX - rect.left) / rect.width, 0, 1), clamp((event.clientY - rect.top) / rect.height, 0, 1));
+    apply(clamp((event.clientX - rect.left) / rect.width, 0, 1), clamp((event.clientY - rect.top) / rect.height, 0, 1), event);
   };
   element.addEventListener('pointerdown', (event) => {
     event.preventDefault();
@@ -1640,11 +1642,12 @@ function dragArea(element, apply) {
   element.addEventListener('pointermove', (event) => {
     if (element.hasPointerCapture(event.pointerId)) move(event);
   });
-  element.addEventListener('pointerup', () => remember(slotColor()));
+  if (done) element.addEventListener('pointerup', done);
 }
 
-dragArea($('sv'), (x, y) => setHsv({ h: hsv.h, s: x, v: 1 - y }));
-dragArea($('hue'), (x) => setHsv({ ...hsv, h: Math.min(359.9, x * 360) }));
+const rememberColor = () => remember(slotColor());
+dragArea($('sv'), (x, y) => setHsv({ h: hsv.h, s: x, v: 1 - y }), rememberColor);
+dragArea($('hue'), (x) => setHsv({ ...hsv, h: Math.min(359.9, x * 360) }), rememberColor);
 
 const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 
@@ -1824,14 +1827,19 @@ function addPages(pages) {
 
 const addBlankPage = () => addPages([makePage(`page ${doc.pages.length + 1}`, 1280, 720)]);
 
-async function addPictures(blobs, names) {
+// `captured` is given for captures: their names stay whole, and it says which request of the
+// AI's they answer, if one.
+async function addPictures(blobs, names, captured) {
   const target = doc;
   const pages = [];
   for (let i = 0; i < blobs.length; i += 1) {
     try {
       const entry = await addBlob(blobs[i]);
-      const name = (names[i] || `picture ${doc.pages.length + i + 1}`).replace(/\.[a-z]+$/i, '');
-      pages.push(makePage(name, entry.img.naturalWidth, entry.img.naturalHeight, entry.key));
+      let name = names[i] || `picture ${doc.pages.length + i + 1}`;
+      if (!captured) name = name.replace(/\.[a-z]+$/i, ''); // a file's ending
+      const made = makePage(name, entry.img.naturalWidth, entry.img.naturalHeight, entry.key);
+      if (captured && captured.request) made.capture = captured.request;
+      pages.push(made);
     } catch (error) {
       toast(error.message);
     }
@@ -2342,6 +2350,7 @@ function refresh() {
   $('btn-copy').disabled = $('btn-export').disabled = !page();
   refreshOptions();
   refreshPages();
+  refreshCaptures();
   refreshLayers();
   requestRender();
 }
@@ -2557,7 +2566,7 @@ async function loadSketch(id) {
     const entry = images.get(key) || addImage(key, `/api/sketches/${sketch.id}/images/${key}`, null);
     entry.remote[sketch.id] = key;
   }
-  setDoc({ id: sketch.id, title: sketch.title || '', revision: sketch.revision, notes: sketch.notes || '', ask: sketch.ask || null, pages });
+  setDoc({ id: sketch.id, title: sketch.title || '', revision: sketch.revision, notes: sketch.notes || '', ask: sketch.ask || null, captures: sketch.captures || [], pages });
 }
 
 // Saves before leaving the current sketch; if that fails, asks before dropping the changes.
@@ -2611,7 +2620,7 @@ $('btn-save-copy').addEventListener('click', async () => {
     const created = await sendJson('/api/sketches', 'POST', { title });
     if (doc !== target) return;
     // Pictures are uploaded again to the new sketch by the save.
-    Object.assign(target, { id: created.id, revision: created.revision, title, ask: null });
+    Object.assign(target, { id: created.id, revision: created.revision, title, ask: null, captures: [] });
     lastSaved = contentOf(created);
     conflict = false;
     saveError = '';
@@ -2619,6 +2628,7 @@ $('btn-save-copy').addEventListener('click', async () => {
     $('title').value = title;
     window.history.replaceState(null, '', `/?sketch=${target.id}`);
     refreshAsk();
+    refreshCaptures();
     markDirty();
     await flush();
   } catch (error) {
@@ -2727,7 +2737,7 @@ async function loadScreens() {
     for (const id of ['screen-search', 'screen-list', 'shot-size-label', 'btn-render']) $(id).hidden = Boolean(answer.why);
     $('no-project').hidden = !answer.why;
     $('no-project-why').textContent = !answer.why || answer.chosen ? answer.why || ''
-      : 'Optional: the screens of a Godot project can be added too.';
+      : 'Optional: screens from a project folder can be added too.';
     refreshScreenList();
   } catch (error) {
     $('shot-error').textContent = `The screen list could not be read: ${error.message}`;
@@ -2748,6 +2758,258 @@ async function openAdd() {
   await loadScreens();
 }
 
+// ---------------------------------------------------------------- the window's bridge
+
+// What only the program's own window can do (app.py). A plain browser has none of it.
+const bridge = () => (window.pywebview && window.pywebview.api) || null;
+// What shows the window that a call comes from the page it serves.
+const bridgeToken = () => document.querySelector('meta[name="asc-token"]').content;
+
+// The command is scrolled inside the dialog, and can be run once its end has been in sight.
+function askToRun(project, command) {
+  const dialog = $('dlg-approve');
+  const box = $('approve-command');
+  const run = $('btn-approve-run');
+  if (dialog.open) return Promise.resolve(false);
+  const count = command.length - 1;
+  $('approve-project').textContent = `Project folder:\n${project}`;
+  $('approve-count').textContent = `Command: a program and ${count} argument${count === 1 ? '' : 's'}`;
+  box.textContent = JSON.stringify(command, null, 2);
+  run.disabled = true;
+  dialog.returnValue = '';
+  const check = () => {
+    if (box.scrollTop + box.clientHeight >= box.scrollHeight - 2) run.disabled = false;
+    $('approve-more').hidden = !run.disabled;
+  };
+  return new Promise((resolve) => {
+    const watch = new ResizeObserver(check);
+    box.onscroll = check;
+    dialog.addEventListener('close', () => {
+      watch.disconnect();
+      resolve(dialog.returnValue === 'run');
+    }, { once: true });
+    dialog.showModal();
+    box.scrollTop = 0;
+    watch.observe(box);
+  });
+}
+
+$('btn-approve-cancel').addEventListener('click', () => $('dlg-approve').close());
+$('btn-approve-run').addEventListener('click', () => $('dlg-approve').close('run'));
+
+// Before a project's command runs for the first time, or after it changed: the person's yes,
+// which only a click here can give.
+async function approveCommand({ project, command }) {
+  if (!bridge() || !bridge().approve) {
+    throw new Error("This project's command is not approved yet. Approve it in the program's window.");
+  }
+  const yes = await askToRun(project, command);
+  if (!yes) return false;
+  const answer = await bridge().approve(bridgeToken(), project, command);
+  if (answer.error) throw new Error(answer.error);
+  return true;
+}
+
+// ---------------------------------------------------------------- capture
+
+const CAPTURE_HINTS = {
+  window: 'Pick a window. Menus that are open are not part of it: use Screen or Area for those.',
+  screen: 'Pick a screen. This window gets out of the way first.',
+  area: 'Pick a screen to freeze, then drag a rectangle on it.',
+};
+const capture = { kind: 'window', request: null, run: 0, found: null, busy: false, shot: null, name: '', rect: null };
+
+const canCapture = () => Boolean(bridge() && bridge().capture_take);
+
+// The AI's requests for captures, above the canvas, each marked once a page answers it.
+function refreshCaptures() {
+  const asked = doc.captures || [];
+  const signature = JSON.stringify([canCapture(), asked.map((c) => [c.id, c.text, doc.pages.some((p) => p.capture === c.id)])]);
+  const box = $('captures');
+  box.hidden = !asked.length;
+  if (box.dataset.signature === signature) return;
+  box.dataset.signature = signature;
+  box.replaceChildren(...asked.map((request) => {
+    const row = element('div', 'capture-ask');
+    const text = element('span');
+    const added = doc.pages.some((p) => p.capture === request.id);
+    text.textContent = `Your AI asks for a capture: ${request.text}${added ? ' (added)' : ''}`;
+    row.append(text);
+    if (canCapture()) {
+      const button = element('button', added ? '' : 'primary');
+      button.textContent = 'Capture';
+      button.addEventListener('click', () => openCapture(request));
+      row.append(button);
+    }
+    return row;
+  }));
+}
+
+function showCaptureButtons() {
+  $('btn-capture').hidden = $('btn-add-capture').hidden = !canCapture();
+  refreshCaptures();
+}
+
+function showArea(shown) {
+  $('capture-choose').hidden = shown;
+  $('capture-area').hidden = !shown;
+  $('btn-capture-use').hidden = !shown;
+  $('btn-capture-use').disabled = true;
+  $('dlg-capture').classList.toggle('wide', shown);
+}
+
+function refreshCaptureList() {
+  for (const button of document.querySelectorAll('[data-capture]')) button.setAttribute('aria-pressed', String(button.dataset.capture === capture.kind));
+  $('capture-hint').textContent = CAPTURE_HINTS[capture.kind];
+  const row = (label, detail, which, preview) => {
+    const button = element('button');
+    if (preview !== undefined) {
+      const picture = element(preview ? 'img' : 'span', preview ? '' : 'no-preview');
+      if (preview) {
+        picture.src = `data:image/png;base64,${preview}`;
+        picture.alt = '';
+      }
+      button.append(picture);
+    }
+    const text = element('span');
+    const small = element('small');
+    text.textContent = label;
+    small.textContent = detail;
+    text.append(small);
+    button.append(text);
+    button.disabled = capture.busy;
+    button.addEventListener('click', () => takeCapture(which));
+    return button;
+  };
+  const found = capture.found;
+  let rows = [];
+  if (found && capture.kind === 'window') rows = found.windows.map((w) => row(w.title, w.program, w.id, w.preview));
+  else if (found) {
+    rows = found.screens.map((m, i) => row(`Screen ${i + 1}`, `${m.width} x ${m.height}${m.primary ? ', main' : ''}`, i));
+    if (capture.kind === 'screen' && rows.length > 1) rows.push(row('All screens', 'One picture of every screen', 'all'));
+  }
+  $('capture-list').replaceChildren(...rows);
+  if (!rows.length) $('capture-list').textContent = found ? 'There is no window to capture.' : 'Looking';
+}
+
+async function loadCaptureList() {
+  const run = capture.run;
+  const found = await bridge().capture_list(bridgeToken());
+  if (run !== capture.run) return;
+  if (found.error) $('capture-error').textContent = found.error;
+  capture.found = found.error ? { windows: [], screens: [] } : found;
+  refreshCaptureList();
+}
+
+// `request` is the AI's, when its button was used.
+async function openCapture(request) {
+  if (!canCapture() || $('dlg-capture').open) return;
+  finishText();
+  if ($('dlg-add').open) $('dlg-add').close();
+  Object.assign(capture, { request: request ? request.id : null, found: null, busy: false });
+  $('capture-for').hidden = !request;
+  $('capture-for').textContent = request ? `Your AI asks for a capture: ${request.text}` : '';
+  $('capture-error').textContent = '';
+  showArea(false);
+  refreshCaptureList();
+  $('dlg-capture').showModal();
+  await loadCaptureList();
+}
+
+async function takeCapture(which) {
+  if (capture.busy) return;
+  capture.busy = true;
+  const run = capture.run;
+  const target = doc;
+  $('capture-error').textContent = '';
+  refreshCaptureList();
+  try {
+    const answer = await bridge().capture_take(bridgeToken(), capture.kind, which, Number($('capture-delay').value));
+    if (run !== capture.run || doc !== target) return;
+    if (answer.error) {
+      $('capture-error').textContent = answer.error;
+      return;
+    }
+    const blob = await (await fetch(`data:image/png;base64,${answer.image}`)).blob();
+    if (capture.kind !== 'area') {
+      await addCapture(blob, answer.name, answer.numbered);
+      return;
+    }
+    capture.shot = await createImageBitmap(blob);
+    capture.name = answer.name;
+    capture.rect = null;
+    showArea(true);
+    $('capture-canvas').width = capture.shot.width;
+    $('capture-canvas').height = capture.shot.height;
+    drawArea();
+  } catch (error) {
+    $('capture-error').textContent = error.message;
+  } finally {
+    if (run === capture.run) {
+      capture.busy = false;
+      refreshCaptureList();
+    }
+  }
+}
+
+async function addCapture(blob, name, numbered) {
+  const { request } = capture;
+  $('dlg-capture').close();
+  let label = name;
+  if (numbered) { // a window: its program and the first number no page has
+    let n = 1;
+    while (doc.pages.some((p) => p.name === `${name} ${n}`)) n += 1;
+    label = `${name} ${n}`;
+  }
+  await addPictures([blob], [label], { request });
+}
+
+function drawArea() {
+  const canvas = $('capture-canvas');
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(capture.shot, 0, 0);
+  const r = capture.rect;
+  $('btn-capture-use').disabled = !r || r.w < 1 || r.h < 1;
+  if (!r) return;
+  ctx.fillStyle = '#0008';
+  ctx.beginPath();
+  ctx.rect(0, 0, canvas.width, canvas.height);
+  ctx.rect(r.x, r.y, r.w, r.h);
+  ctx.fill('evenodd');
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = Math.max(1, canvas.width / canvas.clientWidth);
+  ctx.strokeRect(r.x, r.y, r.w, r.h);
+}
+
+// The rectangle, in the frozen picture's own pixels.
+dragArea($('capture-canvas'), (x, y, event) => {
+  const to = { x: Math.round(x * capture.shot.width), y: Math.round(y * capture.shot.height) };
+  if (event.type === 'pointerdown') capture.from = to;
+  const { from } = capture;
+  capture.rect = { x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), w: Math.abs(to.x - from.x), h: Math.abs(to.y - from.y) };
+  drawArea();
+});
+$('btn-capture-use').addEventListener('click', async () => addCapture(await canvasBlob(cropCanvas(capture.shot, capture.rect)), capture.name));
+$('btn-capture').addEventListener('click', () => openCapture());
+$('btn-add-capture').addEventListener('click', () => openCapture());
+$('btn-capture-cancel').addEventListener('click', () => $('dlg-capture').close());
+// The frozen picture and the list are let go of with the dialog.
+$('dlg-capture').addEventListener('close', () => {
+  capture.run += 1;
+  capture.found = null;
+  capture.shot = null;
+  $('capture-list').replaceChildren();
+  $('capture-canvas').width = 0;
+});
+for (const button of document.querySelectorAll('[data-capture]')) {
+  button.addEventListener('click', () => {
+    capture.kind = button.dataset.capture;
+    $('capture-error').textContent = '';
+    refreshCaptureList();
+  });
+}
+window.addEventListener('pywebviewready', showCaptureButtons);
+
 // ---------------------------------------------------------------- settings
 
 async function openSettings() {
@@ -2763,6 +3025,7 @@ async function openSettings() {
   $('set-project').value = settings.project || '';
   $('set-godot').value = settings.godot || '';
   $('set-godot').placeholder = settings.found ? `Found: ${settings.found}` : 'Not found, choose godot.exe';
+  $('godot-settings').hidden = settings.kind !== 'godot';
   if (settings.project) $('settings-error').textContent = settings.problem || '';
   // Only the program's own window can show a file dialog.
   const browse = Boolean(window.pywebview && window.pywebview.api && window.pywebview.api.browse);
@@ -2772,13 +3035,19 @@ async function openSettings() {
 
 async function saveSettings() {
   $('settings-error').textContent = '';
+  const changes = { project: $('set-project').value.trim() || null };
+  if (!$('godot-settings').hidden) changes.godot = $('set-godot').value.trim() || null;
+  let settings;
   try {
-    await sendJson('/api/settings', 'PUT', {
-      project: $('set-project').value.trim() || null,
-      godot: $('set-godot').value.trim() || null,
-    });
+    settings = await sendJson('/api/settings', 'PUT', changes);
   } catch (error) {
     $('settings-error').textContent = error.message;
+    return;
+  }
+  // A Godot project whose Godot cannot be found: the field for it appears, and the dialog stays.
+  if (settings.kind === 'godot' && !settings.found && $('godot-settings').hidden) {
+    $('godot-settings').hidden = false;
+    $('settings-error').textContent = 'The folder is saved. Godot was not found: choose the Godot program.';
     return;
   }
   $('dlg-settings').close();
@@ -2795,7 +3064,7 @@ $('btn-settings-cancel').addEventListener('click', () => $('dlg-settings').close
 $('btn-settings-save').addEventListener('click', saveSettings);
 for (const button of document.querySelectorAll('[data-browse]')) {
   button.addEventListener('click', async () => {
-    const found = await window.pywebview.api.browse(button.dataset.browse);
+    const found = await window.pywebview.api.browse(bridgeToken(), button.dataset.browse);
     if (found) $(`set-${button.dataset.browse}`).value = found;
   });
 }
@@ -2804,11 +3073,20 @@ async function renderScreens() {
   const run = ++shotRun;
   const names = screens.filter((name) => picked.has(name));
   $('shot-error').textContent = '';
-  $('shot-status').textContent = `Rendering ${names.length} screen${names.length === 1 ? '' : 's'} in Godot`;
+  const making = `Making ${names.length} screen${names.length === 1 ? '' : 's'}`;
+  $('shot-status').textContent = making;
   $('shot-progress').hidden = false;
   refreshScreenButton();
   const started = Date.now();
   try {
+    const { approval } = await api('/api/screens');
+    if (approval && !(await approveCommand(approval))) {
+      if (run !== shotRun) return;
+      $('shot-progress').hidden = true;
+      refreshScreenButton();
+      return;
+    }
+    if (run !== shotRun) return;
     const { job } = await sendJson('/api/shots', 'POST', { screens: names, size: $('shot-size').value });
     let result;
     let failures = 0;
@@ -2824,7 +3102,7 @@ async function renderScreens() {
         continue;
       }
       if (result.state !== 'running') break;
-      $('shot-status').textContent = `Rendering in Godot, ${Math.round((Date.now() - started) / 1000)} s`;
+      $('shot-status').textContent = `${making}, ${Math.round((Date.now() - started) / 1000)} s`;
     }
     if (result.state === 'failed') throw new Error(result.error || 'Rendering failed.');
     const blobs = [];
@@ -2894,11 +3172,22 @@ document.addEventListener('paste', async (event) => {
   else if (choice === 'layer') pasteIntoLayer(blob).catch((error) => toast(error.message));
 });
 
+// A link or text dropped anywhere else would take the window to it: only text fields keep the drop.
+const takesText = (target) => {
+  const at = target instanceof Element ? target : target.parentElement;
+  return Boolean(at && at.closest('textarea, input:not([type]), input[type="text"], input[type="search"]'));
+};
 window.addEventListener('dragover', (event) => {
-  if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+  const files = event.dataTransfer.types.includes('Files');
+  if (!files && takesText(event.target)) return;
+  event.preventDefault();
+  if (!files) event.dataTransfer.dropEffect = 'none';
 });
 window.addEventListener('drop', (event) => {
-  if (!event.dataTransfer.types.includes('Files')) return;
+  if (!event.dataTransfer.types.includes('Files')) {
+    if (!takesText(event.target)) event.preventDefault();
+    return;
+  }
   event.preventDefault();
   const open = document.querySelector('dialog[open]');
   if (open && open !== $('dlg-add')) return;
@@ -3299,6 +3588,7 @@ async function start() {
   showSaveState();
   refreshSend();
   pollListeners();
+  showCaptureButtons(); // if the window's bridge was there before this ran
   const id = new URLSearchParams(window.location.search).get('sketch');
   if (!id) return;
   try {

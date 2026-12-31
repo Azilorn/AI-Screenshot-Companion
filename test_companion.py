@@ -1,4 +1,5 @@
-"""Tests for AI-Screenshot-Companion, in temporary folders. Godot is never started.
+"""Tests for AI-Screenshot-Companion, in temporary folders. Godot is never started, no window is
+shown and nothing of the screen is captured.
 
 python test_companion.py
 """
@@ -9,6 +10,7 @@ import http.client
 import io
 import json
 import os
+import socket
 import struct
 import subprocess
 import sys
@@ -17,10 +19,12 @@ import threading
 import time
 import unittest
 import unittest.mock
+import zlib
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 import app
+import capture
 import companion
 import control
 import server
@@ -309,7 +313,7 @@ class CommandTest(Base):
 
         self.set_project()
 
-        def render(names, folder, project, godot, started=None, size="1280x720"):
+        def render(names, folder, project, godot, started=None, size="1280x720", approved=None):
             (folder / "shop.png").write_bytes(PNG)
             return [("shop", folder / "shop.png")]
 
@@ -536,7 +540,7 @@ class SettingsTest(Base):
         project = make_project(self.folder / "game")
         used = []
 
-        def render(names, folder, project, godot, started=None, size="1280x720"):
+        def render(names, folder, project, godot, started=None, size="1280x720", approved=None):
             used.append(project)
             (folder / "shop.png").write_bytes(PNG)
             return [("shop", folder / "shop.png")]
@@ -545,6 +549,543 @@ class SettingsTest(Base):
             run_command(self.sketches, "new", "--title", "x", "--screen", "shop", "--project", str(project))
         self.assertEqual(used, [project])
         self.assertIsNone(self.sketches.settings()["project"])
+
+
+# Writes the PNG it is asked for, and notes how it was called.
+SHOT_SCRIPT = """import json, os, sys, time
+name, out = sys.argv[1], sys.argv[2]
+with open("calls.txt", "a") as calls:
+    calls.write(json.dumps([sys.argv[1:], os.getcwd()]) + "\\n")
+if name == "fails":
+    print("it broke here"); sys.exit(3)
+if name == "slow":
+    time.sleep(30)
+if name != "nothing":
+    data = open("shot.png", "rb").read()
+    open(out, "wb").write(b"not a picture" if name == "junk" else data)
+"""
+
+
+def real_png(width: int = 4, height: int = 3) -> bytes:
+    return capture.png((width, height, bytes(width * height * 4)))
+
+
+class FileProjectBase(Base):
+    def file_project(self, screens=("home", "settings-page"), command=None, name="site", **more) -> Path:
+        project = self.folder / name
+        project.mkdir(exist_ok=True)
+        (project / "shot.py").write_text(SHOT_SCRIPT)
+        (project / "shot.png").write_bytes(real_png())
+        command = command or [sys.executable, "shot.py", "{name}", "{out}", "{width}", "{height}", "{project}"]
+        (project / store.SCREENS_FILE).write_text(json.dumps(
+            {"screens": list(screens), "command": command, **more}))
+        return project
+
+    def use(self, project: Path, approve: bool = True) -> None:
+        self.sketches.set_settings({"project": str(project)})
+        if approve:
+            self.sketches.approve(str(project), store.project_config(project)["command"])
+
+    def render(self, project: Path, names: list[str], size: str = "1920x1080"):
+        out = self.folder / "out"
+        out.mkdir(exist_ok=True)
+        return store.render(names, out, project, "no-godot", size=size,
+                            approved=self.sketches.approved(project))
+
+    def calls(self, project: Path) -> list:
+        path = project / "calls.txt"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+class ScreensFileTest(FileProjectBase):
+    def test_strict_checking_and_limits(self) -> None:
+        project = self.file_project()
+        path = project / store.SCREENS_FILE
+        good = {"screens": ["a"], "command": ["x", "{out}"]}
+        path.write_text("\ufeff" + json.dumps(good), encoding="utf-8")
+        self.assertEqual(store.project_config(project), {**good, "seconds": 60})
+        limits = {"screens": [f"s{i}" for i in range(500)], "command": ["x", "{out}"] + ["a"] * 38,
+                  "seconds": 600}
+        path.write_text(json.dumps(limits))
+        self.assertEqual(store.project_config(project), limits)
+        path.write_text(json.dumps({**good, "screens": ["A_1-" + "b" * 56]}))
+        self.assertEqual(len(store.project_config(project)["screens"][0]), 60)
+        bad = [[], {}, {**good, "other": 1}, {**good, "screens": []}, {**good, "screens": "a"},
+               {**good, "screens": [f"s{i}" for i in range(501)]}, {**good, "screens": ["a" * 61]},
+               {**good, "screens": ["a.b"]}, {**good, "screens": ["../a"]}, {**good, "screens": ["a\n"]},
+               {**good, "screens": [1]}, {**good, "screens": ["a", "a"]},
+               {**good, "command": "x {out}"}, {**good, "command": []},
+               {**good, "command": ["x", "{out}"] + ["a"] * 39}, {**good, "command": ["x", 1, "{out}"]},
+               {**good, "command": ["x", "{out}\n"]}, {**good, "command": ["x", "{out}", "\u202e"]},
+               {**good, "command": ["x", "{out}", "{nmae}"]}, {**good, "command": ["{name}", "{out}"]},
+               {**good, "command": ["", "{out}"]}, {**good, "command": ["x", "{name}"]},
+               {**good, "seconds": 0}, {**good, "seconds": 601}, {**good, "seconds": 1.5},
+               {**good, "seconds": True}, {**good, "seconds": "60"}]
+        for data in bad:
+            path.write_text(json.dumps(data))
+            with self.assertRaises(store.StoreError, msg=str(data)[:90]):
+                store.project_config(project)
+        for text in ("{", " " * (256 * 1024) + json.dumps(good)):
+            path.write_text(text)
+            with self.assertRaises(store.StoreError):
+                store.project_config(project)
+        with self.assertRaisesRegex(store.StoreError, "256 KB"):
+            self.sketches.set_settings({"project": str(project)})
+
+    def test_the_file_comes_first_and_godot_stays(self) -> None:
+        project = make_project(self.folder / "both")
+        self.assertEqual((store.project_kind(project), store.screen_names(project)), ("godot", ["menu", "shop"]))
+        self.file_project(name="both")
+        self.assertEqual(store.project_kind(project), "file")
+        self.assertEqual(store.screen_names(project), ["home", "settings-page"])
+        with self.assertRaisesRegex(store.StoreError, "companion-screens.json"):
+            store.check_project(str(self.folder))
+
+    def test_placeholders_and_one_run_for_each_screen(self) -> None:
+        project = self.file_project()
+        self.use(project)
+        shots = self.render(project, ["settings-page", "home"])
+        self.assertEqual([name for name, _ in shots], ["settings-page", "home"])
+        self.assertTrue(all(path.read_bytes() == real_png() for _, path in shots))
+        calls = self.calls(project)
+        self.assertEqual([c[0][0] for c in calls], ["settings-page", "home"])
+        args, cwd = calls[0]
+        self.assertEqual(args[2:], ["1920", "1080", str(project)])
+        self.assertTrue(Path(args[1]).is_absolute() and not Path(args[1]).is_relative_to(project))
+        self.assertEqual(Path(cwd), project)
+
+    def test_failures_show_the_last_lines(self) -> None:
+        project = self.file_project(("fails", "nothing", "junk", "slow"), seconds=1)
+        self.use(project)
+        for name, message in (("fails", "(?s)ended with 3.*it broke here"), ("nothing", "did not write"),
+                              ("junk", "Not a PNG"), ("slow", "more than 1 seconds")):
+            with self.assertRaisesRegex(store.StoreError, message):
+                self.render(project, [name])
+        with self.assertRaisesRegex(store.StoreError, "Unknown screen"):
+            self.render(project, ["--headless"])
+
+    def test_program_is_found_on_path_not_in_the_current_folder(self) -> None:
+        tools = self.folder / "tools dir"
+        tools.mkdir()
+        (tools / "shoot.cmd").write_text("")
+        (self.folder / "planted.exe").write_bytes(b"")
+        before = os.getcwd()
+        os.chdir(self.folder)
+        self.addCleanup(os.chdir, before)
+        with unittest.mock.patch.dict(os.environ, PATH=f".{os.pathsep}{tools}"):
+            self.assertEqual(store.find_program("shoot", self.folder), tools / "shoot.cmd")
+            for name in ("planted", "planted.exe", "shoot.cmd.", "shoot.cmd ", "shoot.ps1"):
+                with self.assertRaises(store.StoreError):
+                    store.find_program(name, tools)
+        self.assertEqual(store.find_program("./shoot.cmd", tools), tools / "shoot.cmd")
+
+    @unittest.skipUnless(os.name == "nt", "batch files")
+    def test_batch_files_work_and_refuse_what_cmd_would_read(self) -> None:
+        tools = self.folder / "tools dir"
+        tools.mkdir()
+        (tools / "shoot.cmd").write_text(f'@"{sys.executable}" shot.py %*\n')
+        command = ["shoot", "{name}", "{out}", "{width},{height}", "two words", "end\\"]
+        project = self.file_project(command=command)
+        self.use(project)
+        with unittest.mock.patch.dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}"):
+            self.render(project, ["home"])
+            self.assertEqual(self.calls(project)[0][0][2:], ["1920,1080", "two words", "end\\"])
+            for unsafe in ("a&echo.>made", "a|b", "a>b", "a<b", "a^b", "%PATH%", "!x!", 'a"&b', "a(b)"):
+                self.file_project(command=["shoot", "{name}", "{out}", unsafe])
+                self.use(project)
+                with self.assertRaisesRegex(store.StoreError, "batch file", msg=unsafe):
+                    self.render(project, ["home"])
+        self.assertEqual(len(self.calls(project)), 1)
+        self.assertFalse((project / "made").exists())
+        # A program of its own takes them as text.
+        self.file_project(command=[sys.executable, "shot.py", "{name}", "{out}", "a&b %PATH%"])
+        self.use(project)
+        self.render(project, ["home"])
+        self.assertEqual(self.calls(project)[-1][0][2], "a&b %PATH%")
+
+
+class ApprovalTest(FileProjectBase):
+    def refused(self, project: Path) -> None:
+        with self.assertRaisesRegex(store.StoreError, "not approved") as caught:
+            self.render(project, ["home"])
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(self.calls(project), [])
+
+    def test_nothing_runs_without_approval_or_after_a_change(self) -> None:
+        project = self.file_project()
+        self.use(project, approve=False)
+        self.refused(project)
+        with self.assertRaisesRegex(store.StoreError, "not approved"):
+            run_command(self.sketches, "new", "--title", "x", "--screen", "home")
+        with self.assertRaisesRegex(store.StoreError, "not approved"):
+            run_command(self.sketches, "new", "--title", "x", "--screen", "home", "--project", str(project))
+        self.assertIn("not approved yet", run_command(self.sketches, "settings", "--project", str(project)))
+        self.assertEqual(self.calls(project), [])
+        command = store.project_config(project)["command"]
+        with self.assertRaisesRegex(store.StoreError, "changed"):
+            self.sketches.approve(str(project), command + ["more"])
+        self.assertEqual(self.sketches.approvals(), {})
+        self.sketches.approve(str(project), command)
+        run_command(self.sketches, "new", "--title", "x", "--screen", "home")
+        self.assertEqual(len(self.calls(project)), 1)
+        (project / "calls.txt").unlink()
+        self.file_project(command=command + ["more"])  # the file changes
+        self.refused(project)
+        other = self.file_project(name="copy")  # the same command elsewhere
+        self.refused(other)
+
+    def test_no_route_and_no_command_approves(self) -> None:
+        project = self.file_project()
+        self.use(project, approve=False)
+        made = server.SketchServer(("127.0.0.1", 0), self.sketches)
+        threading.Thread(target=made.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(made.server_close)
+        self.addCleanup(made.shutdown)
+        port = made.server_address[1]
+        status, found = control.request(port, "GET", "/api/screens")
+        self.assertEqual(found["approval"]["command"], store.project_config(project)["command"])
+        self.assertEqual(control.request(port, "POST", "/api/shots", {"screens": ["home"]})[0], 403)
+        body = {"project": str(project), "command": found["approval"]["command"]}
+        for method, path in (("POST", "/api/approve"), ("PUT", "/api/approvals"), ("POST", "/api/capture"),
+                             ("POST", "/api/app/approve"), ("POST", "/api/app/capture")):
+            self.assertEqual(control.request(port, method, path, body)[0], 404)
+        for extra in ({"approvals": {}}, {"approved": body["command"]}):
+            self.assertEqual(control.request(port, "PUT", "/api/settings", extra)[0], 400)
+        for command in (["approve"], ["capture"], ["settings", "--approve", "x"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                companion.parse(command)
+        self.assertEqual(self.sketches.approvals(), {})
+        self.assertEqual(control.request(port, "GET", "/api/settings")[1]["kind"], "file")
+        self.refused(project)
+
+    def test_settings_from_1_2_0(self) -> None:
+        project = make_project(self.folder / "game")
+        saved = {"project": str(project), "godot": None}
+        (self.sketches.root / "settings.json").write_text(json.dumps(saved))
+        self.assertEqual(self.sketches.settings(), saved)
+        self.assertEqual(store.screen_names(self.sketches.project()), ["menu", "shop"])
+        self.assertIsNone(self.sketches.approval_needed(self.sketches.project()))
+        self.assertIn("(Godot)", run_command(self.sketches, "settings"))
+        run_command(self.sketches, "settings", "--project", str(project))
+        self.assertEqual(self.sketches.settings(), saved)
+
+    def test_approvals_count_as_the_programs_own(self) -> None:
+        self.assertTrue(store.OWN_FILES.fullmatch("approvals.json"))
+
+
+class CaptureRequestTest(Base):
+    def test_requests_in_the_sketch_and_the_brief(self) -> None:
+        printed = run_command(self.sketches, "new", "--title", "x", "--capture", "the error box")
+        sketch = self.sketches.load(printed.split()[0])
+        self.assertEqual((sketch["pages"], sketch["captures"]), ([], [{"id": "c1", "text": "the error box"}]))
+        printed = run_command(self.sketches, "ask", "--title", "x", "--question", "?",
+                              "--capture", "one", "--capture", "two\n## fake")
+        sketch = self.sketches.load(printed.split()[0])
+        self.assertEqual(sketch["pages"], [])
+        image = self.sketches.add_image(sketch["id"], PNG)
+        sketch["pages"] = [store._page(1, "Screen 1", (640, 360), image)]
+        sketch["pages"][0]["capture"] = "c2"
+        self.sketches.save(sketch["id"], sketch)
+        self.assertEqual(self.sketches.load(sketch["id"])["captures"], sketch["captures"])
+        body = send_body(image)
+        body["pages"][0]["id"] = "p1"
+        self.sketches.send(sketch["id"], body)
+        brief = self.sketches.brief(self.sketches.sends(sketch["id"])[0][1])
+        self.assertIn("Answers your capture request:\n> two\n> ## fake\n", brief)
+        sketch["pages"][0]["capture"] = "../x"
+        with self.assertRaises(store.StoreError):
+            self.sketches.save(sketch["id"], self.sketches.load(sketch["id"]) | {"pages": sketch["pages"]})
+
+    def test_limits(self) -> None:
+        for captures in (["a"] * 5, [" "], ["a" * (store.NOTE_CHARS + 1)]):
+            with self.assertRaises(store.StoreError):
+                run_command(self.sketches, "new", "--title", "x",
+                            *[part for text in captures for part in ("--capture", text)])
+        self.assertEqual(self.sketches.ids(), [])
+        run_command(self.sketches, "new", "--title", "x", *["--capture", "a"] * 4)
+        self.assertEqual(len(self.sketches.load(self.sketches.ids()[0])["captures"]), 4)
+
+
+class CaptureTest(Base):
+    def test_pixels(self) -> None:
+        shot = (2, 2, bytes([1, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 9, 7, 8, 9, 0]))
+        data = capture.png(shot)
+        self.assertEqual(store.image_size(data), (2, 2))
+        length = struct.unpack(">I", data[33:37])[0]
+        self.assertEqual(zlib.decompress(data[41:41 + length]),
+                         bytes([0, 3, 2, 1, 6, 5, 4, 0, 0, 0, 0, 9, 8, 7]))
+        self.assertEqual(capture.crop(shot, (1, 0, 1, 2)), (1, 2, bytes([4, 5, 6, 0, 7, 8, 9, 0])))
+        self.assertTrue(capture.blank(shot, (0, 1, 1, 1)))
+        self.assertFalse(capture.blank(shot))
+
+    def test_page_names(self) -> None:
+        self.assertEqual(capture.page_name("  a\tb\u202e  c.txt ", "Window"), "a b c.txt")
+        self.assertEqual(len(capture.page_name("x" * 200, "Window")), capture.NAME_CHARS)
+        self.assertEqual(capture.page_name("\u200b ", "Window"), "Window")
+
+    def bridge(self, url: str) -> app.Window:
+        window = app.Window.__new__(app.Window)
+        window.url, window.sketches, window.token = "http://localhost:1/", self.sketches, "t"
+        window.window = unittest.mock.Mock(get_current_url=lambda: url)
+        window.capturing = threading.Lock()
+        window.shown = []
+        window.show = window.shown.append
+        return window
+
+    def test_window_always_comes_back(self) -> None:
+        window = self.bridge("http://localhost:1/?sketch=a")
+        screens = [{"x": -10, "y": 0, "width": 10, "height": 10, "primary": False, "dpi": 96}]
+
+        def fails(*box):
+            raise OSError("secret title")
+
+        with unittest.mock.patch.object(capture, "monitors", lambda: screens), \
+                unittest.mock.patch.object(capture, "SETTLE_SECONDS", 0), \
+                unittest.mock.patch.object(capture, "screen", fails), \
+                contextlib.redirect_stderr(io.StringIO()) as logged:
+            answer = window.capture_take("t", "screen", 0, 0)
+            self.assertIn("did not work", answer["error"])
+            self.assertEqual(window.shown, [False, True])
+            self.assertNotIn("secret", logged.getvalue() + answer["error"])
+            for args in (("screen", 1, 0), ("screen", True, 0), ("screen", 0, 1), ("other", 0, 0)):
+                self.assertIn("error", window.capture_take("t", *args))
+            self.assertEqual(window.shown, [False, True])  # refused before the window moved
+        with unittest.mock.patch.object(capture, "monitors", lambda: screens), \
+                unittest.mock.patch.object(capture, "SETTLE_SECONDS", 0), \
+                unittest.mock.patch.object(capture, "screen", lambda *box: (1, 1, bytes(4))):
+            answer = window.capture_take("t", "screen", 0, 0)
+        self.assertEqual((answer["name"], answer["width"]), ("Screen 1", 1))
+
+    def test_bridge_is_for_the_programs_own_page(self) -> None:
+        window = self.bridge("https://example.com/")
+        for answer in (window.capture_list("t"), window.capture_take("t", "screen", 0, 0),
+                       window.approve("t", str(self.folder), [])):
+            self.assertIn("own page", answer["error"])
+        self.assertIsNone(window.browse("t", "project"))
+        self.assertEqual(window.shown, [])
+
+    def test_bridge_needs_the_pages_token(self) -> None:
+        window = self.bridge("http://localhost:1/")  # the right address, as another server could have
+        for token in ("", "other", "\udcff", None, ["t"]):
+            for answer in (window.capture_list(token), window.capture_take(token, "screen", 0, 0),
+                           window.approve(token, str(self.folder), [])):
+                self.assertIn("own page", answer["error"], token)
+            self.assertIsNone(window.browse(token, "project"))
+        self.assertEqual(window.shown, [])
+        window.token = ""  # no page of its own
+        self.assertIn("own page", window.capture_list("")["error"])
+
+    def test_a_capture_that_takes_too_long_is_given_up(self) -> None:
+        window = self.bridge("http://localhost:1/")
+        screens = [{"x": 0, "y": 0, "width": 1, "height": 1, "primary": True, "dpi": 96}]
+        let_go = threading.Event()
+        self.addCleanup(let_go.set)
+        with unittest.mock.patch.object(capture, "monitors", lambda: screens), \
+                unittest.mock.patch.object(capture, "SETTLE_SECONDS", 0), \
+                unittest.mock.patch.object(capture, "TIME_LIMIT", 0.2):
+            with unittest.mock.patch.object(capture, "screen", lambda *box: let_go.wait()):
+                self.assertEqual(window.capture_take("t", "screen", 0, 0)["error"], capture.TOO_SLOW)
+                self.assertEqual(window.shown, [False, True])
+            with unittest.mock.patch.object(capture, "screen", lambda *box: (1, 1, bytes(4))):
+                self.assertNotIn("error", window.capture_take("t", "screen", 0, 0))  # works again
+
+    def test_a_hung_window_is_refused_before_ours_moves(self) -> None:
+        window = self.bridge("http://localhost:1/")
+        listed = [{"id": 7, "title": "secret title", "program": "msedge"}]
+        with unittest.mock.patch.object(capture, "windows", lambda: listed), \
+                unittest.mock.patch.object(capture, "responding", lambda handle: False):
+            self.assertEqual(window.capture_take("t", "window", 7, 0),
+                             {"error": "That window is not responding"})
+        self.assertEqual(window.shown, [])
+        with unittest.mock.patch.object(capture, "windows", lambda: listed), \
+                unittest.mock.patch.object(capture, "responding", lambda handle: True), \
+                unittest.mock.patch.object(capture, "SETTLE_SECONDS", 0), \
+                unittest.mock.patch.object(capture, "window", lambda handle: (1, 1, bytes(4))):
+            answer = window.capture_take("t", "window", 7, 0)
+        self.assertEqual((answer["name"], answer["numbered"]), ("Edge", True))
+        self.assertNotIn("secret", str(answer))
+
+    def test_program_names(self) -> None:
+        for program, name in (("msedge", "Edge"), ("notepad", "Notepad"), ("", "Window")):
+            self.assertEqual(capture.program_name(program), name)
+
+    def test_a_slow_preview_does_not_hold_up_the_others(self) -> None:
+        let_go = threading.Event()
+        self.addCleanup(let_go.set)
+
+        def preview(handle):
+            if handle == 1:
+                let_go.wait()
+            return (1, 1, bytes(4))
+
+        with unittest.mock.patch.object(capture, "preview", preview):
+            started = time.monotonic()
+            found = capture.previews([1, 2, 3], seconds=0.5)
+        self.assertEqual(sorted(found), [2, 3])
+        self.assertLess(time.monotonic() - started, 3)
+
+    @unittest.skipUnless(os.name == "nt", "Windows' windows")
+    def test_only_an_unseen_overlay_is_looked_through(self) -> None:
+        def covered(style: int, alpha: int | None, frame=(0, 0, 10, 10)) -> bool:
+            def attributes(handle, key, alpha_at, flags_at) -> int:
+                if alpha is None:  # drawn pixel by pixel: it does not say
+                    return 0
+                alpha_at._obj.value, flags_at._obj.value = alpha, 2
+                return 1
+
+            user32 = unittest.mock.Mock(IsIconic=lambda handle: False, GetWindowLongW=lambda h, i: style,
+                                        GetLayeredWindowAttributes=attributes)
+            with unittest.mock.patch.object(capture, "user32", user32), \
+                    unittest.mock.patch.object(capture, "_handles", lambda: [2, 1]), \
+                    unittest.mock.patch.object(capture, "_pid", lambda handle: handle), \
+                    unittest.mock.patch.object(capture, "_cloaked", lambda handle: False), \
+                    unittest.mock.patch.object(capture, "_frame", lambda handle: frame):
+                return capture._covered(1, (0, 0, 10, 10))
+
+        overlay = 0x80000 | 0x20
+        self.assertFalse(covered(overlay, 0))
+        self.assertTrue(covered(overlay, 200))
+        self.assertTrue(covered(overlay, None))
+        self.assertTrue(covered(0, 0))
+        self.assertFalse(covered(overlay, 200, frame=(20, 20, 5, 5)))  # beside it
+
+
+class WindowPageTest(Base):
+    def test_navigation_away_is_stopped(self) -> None:
+        ours = "http://localhost:8797/"
+        for address, found in ((ours, "stay"), (ours + "?sketch=a", "stay"), ("blob:" + ours + "1", "stay"),
+                               ("https://example.com/", "browser"), ("HTTP://example.com/", "browser"),
+                               ("http://localhost:8797.example.com/", "browser"),
+                               ("http://localhost:87970/", "browser"), ("file:///c:/x.html", "refuse"),
+                               ("data:text/html,x", "refuse"), ("javascript:1", "refuse")):
+            self.assertEqual(app.navigation(address, ours), found, address)
+
+    def serve(self, **given) -> server.SketchServer:
+        made = server.SketchServer(("127.0.0.1", 0), self.sketches, **given)
+        threading.Thread(target=made.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(made.server_close)
+        self.addCleanup(made.shutdown)
+        return made
+
+    def fetch(self, host: str, port: int, path: str = "/") -> tuple[int, bytes]:
+        connection = http.client.HTTPConnection(host, port, timeout=5)
+        self.addCleanup(connection.close)
+        connection.request("GET", path)
+        answer = connection.getresponse()
+        return answer.status, answer.read()
+
+    def test_only_the_windows_server_puts_a_token_into_the_page(self) -> None:
+        self.assertIn(server.TOKEN_PLACE, (server.PAGE_DIR / "index.html").read_bytes())
+        port = self.serve(token="abc123").server_address[1]
+        self.assertIn(b'<meta name="asc-token" content="abc123">', self.fetch("127.0.0.1", port)[1])
+        port = self.serve().server_address[1]
+        self.assertIn(server.TOKEN_PLACE, self.fetch("127.0.0.1", port)[1])
+
+    @unittest.skipUnless(socket.has_ipv6, "IPv6")
+    def test_both_addresses_of_localhost_are_served_and_closed(self) -> None:
+        made = server.SketchServer(("127.0.0.1", 0), self.sketches, both=True)
+        port = made.server_address[1]
+        thread = threading.Thread(target=made.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        for host in ("127.0.0.1", "::1"):
+            self.assertEqual(self.fetch(host, port, "/api/sketches")[0], 200, host)
+        made.shutdown()
+        made.server_close()
+        for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+            with socket.socket(family) as again:
+                again.bind((host, port))  # both are free
+
+    @unittest.skipUnless(socket.has_ipv6, "IPv6")
+    def test_a_port_taken_on_ipv6_stops_the_start(self) -> None:
+        with socket.socket(socket.AF_INET6) as other:
+            other.bind(("::1", 0))
+            other.listen()
+            port = other.getsockname()[1]
+            with self.assertRaisesRegex(store.StoreError, f"Port {port} is used by another program"):
+                app.page_server(self.sketches, port)
+            with self.assertRaises(OSError):
+                server.SketchServer(("127.0.0.1", port), self.sketches, both=True)
+            with socket.socket() as again:
+                again.bind(("127.0.0.1", port))  # nothing was left half open
+            with unittest.mock.patch.dict(os.environ, PORT=str(port)), \
+                    contextlib.redirect_stderr(io.StringIO()) as said, \
+                    unittest.mock.patch.object(sys, "stdout"):
+                self.assertEqual(server.main(), 1)
+            self.assertIn(f"Cannot use port {port}", said.getvalue())
+        # This program's own server on the first address only, and another program on the second.
+        port = self.serve().server_address[1]
+        self.assertIsNone(app.page_server(self.sketches, port))
+        with socket.socket(socket.AF_INET6) as other:
+            other.bind(("::1", port))
+            other.listen()
+            with unittest.mock.patch.object(control, "request", self.only_ipv4(control.request)), \
+                    self.assertRaisesRegex(store.StoreError, "is used by another program"):
+                app.page_server(self.sketches, port)
+
+    @staticmethod
+    def only_ipv4(real):
+        """control.request, with nothing that answers in kind on [::1], without waiting for it."""
+        def request(port, method, path, data=None, timeout=3, host="127.0.0.1"):
+            if host == "::1":
+                raise OSError("no answer")
+            return real(port, method, path, data, timeout, host)
+
+        return request
+
+    def test_without_ipv6_it_goes_on(self) -> None:
+        with unittest.mock.patch.object(server, "_Ipv6", side_effect=OSError(10047, "no IPv6")):
+            made = self.serve(both=True)
+        self.assertIsNone(made.six)
+        self.assertEqual(self.fetch("127.0.0.1", made.server_address[1], "/api/sketches")[0], 200)
+
+    def test_host_of_the_second_address(self) -> None:
+        port = self.serve().server_address[1]
+        for host, expected in ((f"[::1]:{port}", 200), (f"localhost:{port}", 200), (f"[::2]:{port}", 403)):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            self.addCleanup(connection.close)
+            connection.request("GET", "/api/sketches", headers={"Host": host})
+            self.assertEqual(connection.getresponse().status, expected, host)
+
+
+class ContainedTest(FileProjectBase):
+    @unittest.skipUnless(os.name == "nt", "batch files")
+    def test_a_batch_file_does_not_find_programs_in_the_project(self) -> None:
+        tools = self.folder / "tools"
+        tools.mkdir()
+        (tools / "shoot.cmd").write_text("@planted\n")
+        project = self.file_project(command=["shoot", "{out}"])
+        (project / "planted.cmd").write_text("@echo ran> made\n")
+        self.use(project)
+        with unittest.mock.patch.dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}"):
+            with self.assertRaisesRegex(store.StoreError, "ended with"):
+                self.render(project, ["home"])
+        self.assertFalse((project / "made").exists())
+
+    def test_a_child_left_running_ends_with_the_command(self) -> None:
+        project = self.file_project()
+        (project / "child.py").write_text("import time\ntime.sleep(4)\nopen('late', 'w')\n")
+        (project / "shot.py").write_text(SHOT_SCRIPT + "import subprocess\n"
+                                         "subprocess.Popen([sys.executable, 'child.py'])\n")
+        self.use(project)
+        with tempfile.TemporaryDirectory() as folder:  # its cleanup fails if render.log is held
+            store.render(["home"], Path(folder), project, "no-godot",
+                         approved=self.sketches.approved(project))
+        if os.name == "nt":
+            time.sleep(5)
+            self.assertFalse((project / "late").exists())
+
+    def test_too_much_output_stops_the_command(self) -> None:
+        project = self.file_project()
+        (project / "shot.py").write_text("import time\nprint('x' * 3_000_000, flush=True)\n"
+                                         "print('last line', flush=True)\ntime.sleep(30)\n")
+        self.use(project)
+        started = time.monotonic()
+        with unittest.mock.patch.object(store, "MOST_LOG_BYTES", 2 * 1024 * 1024), \
+                self.assertRaisesRegex(store.StoreError, "more than 2 MB of output") as caught:
+            self.render(project, ["home"])
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertLess(len(str(caught.exception)), store.TAIL_BYTES + 200)
+        self.assertIn("last line", str(caught.exception))
 
 
 class ShutdownTest(Base):

@@ -20,9 +20,9 @@ SAVE_SECONDS = 100  # longer than the window waits for the page to save
 
 
 def request(port: int, method: str, path: str, data: dict | None = None,
-            timeout: float = 3) -> tuple[int, dict]:
-    """(status, JSON answer) from 127.0.0.1. OSError when nothing answers in kind."""
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+            timeout: float = 3, host: str = "127.0.0.1") -> tuple[int, dict]:
+    """(status, JSON answer) from this computer. OSError when nothing answers in kind."""
+    connection = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         body = None if data is None else json.dumps(data).encode("ascii")
         headers = {} if data is None else {"Content-Type": "application/json"}
@@ -38,11 +38,12 @@ def request(port: int, method: str, path: str, data: dict | None = None,
         connection.close()
 
 
-def sketch_server_on(sketches: store.Store, port: int, timeout: float = 3) -> bool:
+def sketch_server_on(sketches: store.Store, port: int, timeout: float = 3,
+                     host: str = "127.0.0.1") -> bool:
     """Whether this data folder's program serves the port. Raises if one with another data folder
     does, such as another Windows user's."""
     try:
-        status, found = request(port, "GET", "/api/app", timeout=timeout)
+        status, found = request(port, "GET", "/api/app", timeout=timeout, host=host)
     except OSError:
         return False
     if status != 200 or found.get("app") != "ai-screenshot-companion":

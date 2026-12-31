@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="asc-token" content="">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AI-Screenshot-Companion</title>
   <link rel="icon" href="data:,">
@@ -13,6 +14,7 @@
     <button id="btn-open" title="Open a sketch" aria-label="Open a sketch">Open</button>
     <button id="btn-new" title="New sketch" aria-label="New sketch">New</button>
     <button id="btn-add" title="Add picture" aria-label="Add picture">Add picture</button>
+    <button id="btn-capture" title="Capture a window or screen" aria-label="Capture a window or screen" hidden>Capture</button>
     <span id="save-state" role="status" aria-live="polite">New</span>
     <button id="btn-undo" class="icon" title="Undo (Ctrl+Z)" aria-label="Undo (Ctrl+Z)">&#8630;</button>
     <button id="btn-redo" class="icon" title="Redo (Ctrl+Y)" aria-label="Redo (Ctrl+Y)">&#8631;</button>
@@ -63,6 +65,7 @@
         <div id="ask-question"></div>
         <div id="ask-choices"></div>
       </div>
+      <div id="captures" hidden></div>
       <div id="banner" role="alert" hidden>
         <span id="banner-text"></span>
         <button id="btn-load-newer">Load the newer one</button>
@@ -160,12 +163,13 @@
     <div class="actions start">
       <button id="btn-file" class="primary">Open file</button>
       <button id="btn-blank">Blank page</button>
+      <button id="btn-add-capture" hidden>Capture</button>
     </div>
     <input id="screen-search" type="search" placeholder="Search project screens" aria-label="Search project screens" hidden>
     <div id="screen-list" hidden></div>
     <div id="no-project" hidden>
       <p id="no-project-why"></p>
-      <button id="btn-choose-project">Choose a project</button>
+      <button id="btn-choose-project">Choose a project folder</button>
     </div>
     <label id="shot-size-label" hidden>Size <select id="shot-size">
       <option value="1280x720">1280 x 720</option>
@@ -182,18 +186,50 @@
     </div>
   </dialog>
 
+  <dialog id="dlg-capture">
+    <h2>Capture</h2>
+    <p id="capture-for" class="hint" hidden></p>
+    <div id="capture-choose">
+      <div class="actions start" role="group" aria-label="What to capture">
+        <button data-capture="window">Window</button>
+        <button data-capture="screen">Screen</button>
+        <button data-capture="area">Area</button>
+        <span class="grow"></span>
+        <label>Delay <select id="capture-delay">
+          <option value="0">None</option>
+          <option value="3">3 seconds</option>
+          <option value="5">5 seconds</option>
+        </select></label>
+      </div>
+      <p id="capture-hint" class="hint"></p>
+      <div id="capture-list"></div>
+    </div>
+    <div id="capture-area" hidden>
+      <p class="hint">Drag a rectangle on the picture.</p>
+      <canvas id="capture-canvas" aria-label="The frozen screen: drag to choose an area"></canvas>
+    </div>
+    <div id="capture-error" class="error" role="alert"></div>
+    <div class="actions">
+      <span class="grow"></span>
+      <button id="btn-capture-cancel">Cancel</button>
+      <button id="btn-capture-use" class="primary" hidden disabled>Add area</button>
+    </div>
+  </dialog>
+
   <dialog id="dlg-settings">
     <h2>Settings</h2>
-    <label for="set-project">Project folder (optional), to add its screens as pictures</label>
-    <p class="hint">A Godot project with tools/screenshots.gd that has a SCREENS list and takes --full, --out and --window.</p>
+    <label for="set-project">Project folder (optional)</label>
+    <p class="hint">To add its screens as pictures, from a folder with companion-screens.json (any program), or a Godot project with tools/screenshots.gd.</p>
     <div class="path-row">
       <input id="set-project" type="text" spellcheck="false" placeholder="None">
       <button id="btn-browse-project" data-browse="project" hidden>Browse</button>
     </div>
-    <label for="set-godot">Godot program</label>
-    <div class="path-row">
-      <input id="set-godot" type="text" spellcheck="false">
-      <button id="btn-browse-godot" data-browse="godot" hidden>Browse</button>
+    <div id="godot-settings" hidden>
+      <label for="set-godot">Godot program</label>
+      <div class="path-row">
+        <input id="set-godot" type="text" spellcheck="false">
+        <button id="btn-browse-godot" data-browse="godot" hidden>Browse</button>
+      </div>
     </div>
     <div id="settings-error" class="error" role="alert"></div>
     <div class="actions">
@@ -207,6 +243,16 @@
     <h2>Sketches</h2>
     <div id="sketch-list"></div>
     <div class="actions"><span class="grow"></span><button id="btn-open-cancel">Close</button></div>
+  </dialog>
+
+  <dialog id="dlg-approve" aria-label="Run this command?">
+    <p>Run this command to make the pictures?</p>
+    <p id="approve-project"></p>
+    <p id="approve-count"></p>
+    <div id="approve-command" tabindex="0"></div>
+    <p>It, and any script it starts, can do whatever you can on this computer.</p>
+    <p id="approve-more" class="hint">Scroll to the end of the command to run it.</p>
+    <div class="actions"><button id="btn-approve-cancel">Cancel</button><button id="btn-approve-run" class="primary">Run this command</button></div>
   </dialog>
 
   <dialog id="dlg-ask">

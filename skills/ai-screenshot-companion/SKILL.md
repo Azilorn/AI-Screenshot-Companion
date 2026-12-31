@@ -12,10 +12,13 @@ An installed Windows program. Its commands run from any folder:
 
 They are written `companion COMMAND` below. If the file does not exist, the program is not installed: say so and point to https://github.com/Azilorn/AI-Screenshot-Companion. A saved drawing is called a sketch. Sketches are in `Documents\AI-Screenshot-Companion Files`.
 
-Pictures are given with `--image PATH`. For a Godot project with a `tools/screenshots.gd`, `--screen NAME` renders one of its screens. The project is chosen in the program's settings, or with `--project PATH`.
+Ways to put a picture in a sketch:
+- `--image PATH`: a file you already have.
+- `--capture "what to capture"`: asks the person for a capture of any program on their screen. Only they can take it, and you see nothing until they press Send. Say why you need it. Never capture their screen another way because they have not answered.
+- `--screen NAME`: a screen of a project that can make its own pictures, through a `companion-screens.json` or, for Godot, a `tools/screenshots.gd`. The project is chosen in the program's settings, or with `--project PATH`. If a command says that the project's command is not approved, the person approves it in the window. You cannot, and must not try to: do not edit the settings file.
 
 ## Opening it for the person
-1. If they named pictures or screens, run `companion new --title "..." --image PATH` (repeat `--image` for more) and note the ID it prints.
+1. If they named pictures or screens, run `companion new --title "..." --image PATH` (repeat `--image` for more, or use `--capture "..."` for something on their screen) and note the ID it prints.
 2. `companion open [ID]`. It opens the window, or switches the open one to that sketch after saving.
 3. Start `companion wait --label "<this session's task in a few words>"` in the background, if you can run background commands. It ends when a sketch is sent. Do not poll it. If you cannot, tell the person to press Send and paste the line they get.
 4. Reply in one line.
@@ -25,7 +28,7 @@ Pictures are given with `--image PATH`. For a Godot project with a `tools/screen
 
 ## Asking the person something
 Only when a drawing or a pointed-at spot answers it better than words. Otherwise ask in chat. One question at a time.
-1. `companion ask --title "..." --question "..." [--choice "..."]... [--image PATH [--note "..."]]...`. A `--note` is your remark on the picture before it.
+1. `companion ask --title "..." --question "..." [--choice "..."]... [--image PATH [--note "..."]]... [--capture "..."]...`. A `--note` is your remark on the picture before it.
 2. `companion open ID`, with the ID it prints.
 3. Start `companion wait --label "..." --sketch ID` in the background.
 4. Say in chat what you are asking and that the window is open. They may answer in chat instead: then stop the wait and carry on.

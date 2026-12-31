@@ -5,17 +5,23 @@ Built by build.py. Run unbuilt with the build's Python:
 """
 
 import argparse
+import base64
 import ctypes
 import json
 import os
+import secrets
 import signal
+import socket
 import sys
 import tempfile
 import threading
+import time
 import traceback
+import webbrowser
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+import capture
 import control
 import server
 import store
@@ -25,6 +31,7 @@ MIN_SIZE = (380, 500)
 FIRST_SHARE = 0.8  # of the screen
 PAGE_SECONDS = 90  # for the page to save or change sketch; its own requests stop at 60
 ERROR_ALREADY_EXISTS = 183
+CAPTURE_DELAYS = (0, 3, 5)  # seconds, for opening a menu
 
 
 class Log:
@@ -87,18 +94,38 @@ def hand_over(sketches: store.Store, port: int, sketch_id: str | None, seconds: 
     return False
 
 
-def page_server(sketches: store.Store, port: int) -> server.SketchServer | None:
+def page_server(sketches: store.Store, port: int, token: str = "") -> server.SketchServer | None:
     """A new server for the page, or None to use this program's server already there."""
+    def used(why: object) -> store.StoreError:
+        return store.StoreError(
+            f"Port {port} is used by another program, so {store.NAME} cannot start.\n\n"
+            f"Close that program, or set PORT to another number.\n\n({why})")
+
+    def there() -> None:
+        """The window shows localhost, which may mean [::1]: nothing else may answer there."""
+        try:
+            socket.create_connection(("::1", port), timeout=3).close()
+        except OSError:
+            return
+        if not control.sketch_server_on(sketches, port, host="::1"):
+            raise used("on [::1]")
+
     if control.sketch_server_on(sketches, port):
-        return None
+        return there()
     try:
-        return server.SketchServer(("127.0.0.1", port), sketches)
+        return server.SketchServer(("127.0.0.1", port), sketches, both=True, token=token)
     except OSError as problem:
         if control.sketch_server_on(sketches, port):
-            return None  # it started just now
-        raise store.StoreError(
-            f"Port {port} is used by another program, so {store.NAME} cannot start.\n\n"
-            f"Close that program, or set PORT to another number.\n\n({problem})") from None
+            return there()  # it started just now
+        raise used(problem) from None
+
+
+def navigation(address: str, ours: str) -> str:
+    """What the window does with a navigation: "stay" for its own page, "browser" for a web link,
+    else "refuse"."""
+    if address.startswith((ours, "blob:" + ours)):
+        return "stay"
+    return "browser" if address.lower().startswith(("http://", "https://")) else "refuse"
 
 
 def fit_geometry(saved: dict | None, screens: list[tuple[int, int, int, int]]) -> dict:
@@ -132,14 +159,17 @@ def fit_geometry(saved: dict | None, screens: list[tuple[int, int, int, int]]) -
 class Window:
     """The window, and what the control server asks of it."""
 
-    def __init__(self, sketches: store.Store, url: str) -> None:
+    def __init__(self, sketches: store.Store, url: str, own_pages: bool = True,
+                 token: str = "") -> None:
         import webview
 
         self.sketches = sketches
         self.url = url
+        self.token = token  # in the page this process serves; every call of the bridge brings it
         self.ready = threading.Event()
         self.may_close = False
         self.saving = threading.Lock()
+        self.capturing = threading.Lock()  # held while the window is out of the way
         self.window = webview.create_window(
             TITLE, url, min_size=MIN_SIZE, background_color="#16171a", text_select=True,
             maximized=(sketches.window_geometry() or {}).get("maximized") is True)
@@ -147,16 +177,129 @@ class Window:
         self.window.events.loaded += self.on_loaded
         self.window.events.closing += self.on_closing
 
-        def browse(kind: str) -> str | None:
-            """The page's Browse buttons in Settings: a folder for the project, else a program."""
-            if kind == "project":
-                found = self.window.create_file_dialog(webview.FileDialog.FOLDER)
-            else:
-                found = self.window.create_file_dialog(
-                    webview.FileDialog.OPEN, file_types=("Programs (*.exe)", "All files (*.*)"))
-            return found[0] if found else None
+        # Capturing and approving exist only here, never as a route or a command. Nothing is offered
+        # to pages another process serves, which could be anybody's.
+        if own_pages:
+            self.window.expose(self.browse, self.capture_list, self.capture_take, self.approve)
 
-        self.window.expose(browse)
+    # ---- the page's bridge, each on a thread of its own
+
+    def ours(self, token: object) -> None:
+        """Refuses a call from a page that is not this program's."""
+        known = self.token and isinstance(token, str) and secrets.compare_digest(
+            token.encode("utf-8", "replace"), self.token.encode())
+        if not known or not str(self.window.get_current_url() or "").startswith(self.url.split("?")[0]):
+            raise capture.CaptureError("Only the program's own page can do that")
+
+    def answer(self, token: object, action) -> dict:
+        """What `action` gives, or why not. Nothing of a capture goes into the log, so only the
+        kind of an unforeseen error is kept."""
+        try:
+            self.ours(token)
+            return action()
+        except (capture.CaptureError, store.StoreError) as problem:
+            return {"error": str(problem)}
+        except Exception as problem:
+            print(f"Capture failed: {type(problem).__name__}", file=sys.stderr)
+            return {"error": f"That did not work ({type(problem).__name__})"}
+
+    def browse(self, token: str, kind: str) -> str | None:
+        """The page's Browse buttons in Settings: a folder for the project, else a program."""
+        import webview
+
+        try:
+            self.ours(token)
+        except capture.CaptureError:
+            return None
+        if kind == "project":
+            found = self.window.create_file_dialog(webview.FileDialog.FOLDER)
+        else:
+            found = self.window.create_file_dialog(
+                webview.FileDialog.OPEN, file_types=("Programs (*.exe)", "All files (*.*)"))
+        return found[0] if found else None
+
+    def capture_list(self, token: str) -> dict:
+        """The windows and screens that can be captured."""
+        def listed() -> dict:
+            found = capture.within(capture.TIME_LIMIT, capture.windows, capture.TOO_SLOW)
+            small = capture.previews([each["id"] for each in found])
+            for each in found:
+                picture = small.get(each["id"])
+                each["preview"] = picture and base64.b64encode(picture).decode("ascii")
+            return {"windows": found, "screens": [{"width": m["width"], "height": m["height"],
+                                                   "primary": m["primary"]} for m in capture.monitors()]}
+
+        return self.answer(token, listed)
+
+    def capture_take(self, token: str, kind: str, which: object, delay: int = 0) -> dict:
+        """One picture: of window `which`, of monitor number `which` or "all" for "screen", and of
+        a whole monitor for "area", from which the page then cuts."""
+        def target():
+            """What takes the picture, its page name, and what to say if it takes too long. Checked
+            before the window moves."""
+            if kind == "window":
+                for each in capture.within(capture.TIME_LIMIT, capture.windows, capture.TOO_SLOW):
+                    if each["id"] == which:
+                        if not capture.responding(which):
+                            raise capture.CaptureError(capture.NOT_RESPONDING)
+                        # Not the title, which a web page can choose.
+                        return ((lambda: capture.window(which)), capture.program_name(each["program"]),
+                                capture.NOT_RESPONDING)
+                raise capture.CaptureError("That window has closed or been minimised")
+            screens = capture.monitors()
+            if kind == "screen" and which == "all":
+                return (lambda: capture.screen(*capture.all_screens())), "All screens", capture.TOO_SLOW
+            if kind in ("screen", "area") and type(which) is int and 0 <= which < len(screens):
+                m = screens[which]
+                box = m["x"], m["y"], m["width"], m["height"]
+                return (lambda: capture.screen(*box)), f"Screen {which + 1}", capture.TOO_SLOW
+            raise capture.CaptureError("That screen is not there")
+
+        def taken() -> dict:
+            if delay not in CAPTURE_DELAYS:
+                raise capture.CaptureError("The delay is 0, 3 or 5 seconds")
+            take, name, late = target()
+            shot = self.out_of_the_way(take, delay, late)
+            data = capture.png(shot)
+            if len(data) > store.MAX_BYTES:
+                raise capture.CaptureError("That picture is over 32 MB")
+            return {"name": name, "numbered": kind == "window", "width": shot[0], "height": shot[1],
+                    "image": base64.b64encode(data).decode("ascii")}
+
+        return self.answer(token, taken)
+
+    def approve(self, token: str, project: str, command: list) -> dict:
+        """The person's yes, clicked in this window, to running a project's command."""
+        def approved() -> dict:
+            self.sketches.approve(project, command)
+            return {}
+
+        return self.answer(token, approved)
+
+    def out_of_the_way(self, take, delay: int, late: str = capture.TOO_SLOW):
+        """Hides the window, waits, takes the picture, and always brings the window back: a picture
+        that takes too long, such as of a program that stopped answering, is given up."""
+        if not self.capturing.acquire(blocking=False):
+            raise capture.CaptureError("A capture is already being taken")
+        try:
+            self.show(False)
+            time.sleep(delay + capture.SETTLE_SECONDS)
+            return capture.within(capture.TIME_LIMIT, take, late)
+        finally:
+            try:
+                self.show(True)
+            finally:
+                self.capturing.release()
+
+    def show(self, shown: bool) -> None:
+        def change() -> None:
+            user32 = ctypes.windll.user32
+            handle = ctypes.c_void_p(self.window.native.Handle.ToInt64())
+            user32.ShowWindow(handle, 5 if shown else 0)
+
+        self.on_window_thread(change)
+        if shown:
+            self.front()
 
     # ---- on the window's own thread
 
@@ -227,8 +370,18 @@ class Window:
                     and str(args.Uri).startswith(ours):
                 args.State = CoreWebView2PermissionState.Allow
 
-        self.permission_handler = allow_clipboard
+        def stay(_, args) -> None:
+            """A dropped or clicked link never takes the window away from its page."""
+            address = str(args.Uri)
+            found = navigation(address, ours)
+            if found != "stay":
+                args.Cancel = True
+            if found == "browser":
+                webbrowser.open(address)
+
+        self.permission_handler, self.navigation_handler = allow_clipboard, stay
         view.CoreWebView2.PermissionRequested += allow_clipboard
+        view.CoreWebView2.NavigationStarting += stay  # of the main frame
 
     def page(self, expression: str) -> object:
         """What a promise in the page resolves to."""
@@ -273,6 +426,10 @@ class Window:
         self.to_front()
 
     def to_front(self) -> None:
+        with self.capturing:  # not back into a picture that is being taken
+            self.front()
+
+    def front(self) -> None:
         def front() -> None:
             user32 = ctypes.windll.user32
             handle = ctypes.c_void_p(self.window.native.Handle.ToInt64())
@@ -311,7 +468,8 @@ class Window:
 
 
 def run(sketches: store.Store, port: int, sketch_id: str | None) -> int:
-    pages = page_server(sketches, port)
+    token = secrets.token_hex(32)
+    pages = page_server(sketches, port, token)
     servers = [pages] if pages else []
     serving = []
     try:
@@ -319,7 +477,8 @@ def run(sketches: store.Store, port: int, sketch_id: str | None) -> int:
 
         webview.settings["ALLOW_DOWNLOADS"] = True
         query = f"?sketch={sketch_id}" if sketch_id else ""
-        window = Window(sketches, f"http://localhost:{port}/{query}")
+        window = Window(sketches, f"http://localhost:{port}/{query}", own_pages=pages is not None,
+                        token=token)
         servers.append(server.SketchServer(("127.0.0.1", 0), sketches, app=window))
         for each in servers:
             threading.Thread(target=each.serve_forever, daemon=True).start()

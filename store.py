@@ -1,9 +1,10 @@
 """Sketches on disk, and what server.py and companion.py share. docs/design.md is the contract.
 
-This is the only code that reads or writes the data folder. It also renders game screens
-of the Godot project chosen in settings.json.
+This is the only code that reads or writes the data folder. It also makes the pictures of the
+project chosen in settings.json: with the command in its companion-screens.json, or in Godot.
 """
 
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -38,11 +39,11 @@ try:
 except OSError:
     VERSION = "unknown"
 SETTINGS = ("project", "godot")
-NO_PROJECT = ("No Godot project is chosen. Choose one in Settings, or run: "
+NO_PROJECT = ("No project folder is chosen. Choose one in Settings, or run: "
               f"{COMMAND} settings --project PATH")
 # What the program itself makes in the data folder, and so all that remove-data takes away.
 OWN_FOLDERS = ("sketches", "listeners", "webview")
-_OWN = r"(app-\d{1,5}\.json|window\.json|app\.log|settings\.json)"
+_OWN = r"(app-\d{1,5}\.json|window\.json|app\.log|settings\.json|approvals\.json)"
 OWN_FILES = re.compile(rf"{_OWN}|\.{_OWN}\.[0-9a-f]{{8}}\.tmp")
 DEFAULT_PORT = 8797 if TEST else 8766
 # Seconds Setup and the uninstaller wait for a data folder in use. The web view was measured to hold
@@ -58,10 +59,27 @@ STALE_SECONDS = 5.0
 RENDER_SECONDS = 180
 READ_SECONDS = 3.0  # how long a send waits for its listener to read it
 TAIL = 20
+TAIL_BYTES = 64 * 1024  # of a program's output, the most that is read back
+MOST_LOG_BYTES = 50 * 1024 * 1024  # a program that writes more is stopped
 BLANK_SIZE = (1280, 720)
 SHOT_SIZES = ("1280x720", "1920x1080", "2560x1440", "3840x2160")  # the first is the default
 LOG_BYTES = 100 * 1024
 NOTE_CHARS = 20000  # the most a screenshot's note may hold
+MOST_CAPTURES = 4  # that an AI may ask for in one sketch
+SCREENS_FILE = "companion-screens.json"  # in a project folder: its screens and what draws them
+SCREENS_FILE_BYTES = 256 * 1024
+MOST_SCREENS = 500
+MOST_ARGUMENTS = 40
+ARGUMENT_CHARS = 2000
+COMMAND_SECONDS = 60  # for one screen, unless the file says otherwise
+MOST_COMMAND_SECONDS = 600
+SCREEN_NAME = re.compile(r"[A-Za-z0-9_-]{1,60}")
+PLACEHOLDER = re.compile(r"\{([A-Za-z_]+)\}")
+PLACEHOLDERS = ("name", "out", "width", "height", "project")
+# What cmd.exe reads as something other than text, in or out of quotes, as it may read a batch
+# file's arguments more than once.
+CMD_UNSAFE = frozenset('&|<>^%!"()\r\n\0')
+PROGRAM_TYPES = (".com", ".exe", ".bat", ".cmd")
 ID = re.compile(r"[a-z0-9-]{1,40}")
 IMAGE = re.compile(r"[0-9a-f]{16}\.(png|jpg|webp)")
 IMAGE_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
@@ -296,8 +314,69 @@ def move_old_data(seconds: float = 10) -> Path | None:
     return None
 
 
+def project_config(project: Path) -> dict | None:
+    """The checked contents of the folder's companion-screens.json, or None if it has none."""
+    path = Path(project) / SCREENS_FILE
+    if not os.path.lexists(path):
+        return None
+
+    def bad(why: str) -> StoreError:
+        return StoreError(f"{path}: {why}")
+
+    try:
+        with open(path, "rb") as file:
+            data = file.read(SCREENS_FILE_BYTES + 1)
+    except OSError as problem:
+        raise bad(f"cannot be read ({problem.strerror})") from None
+    if len(data) > SCREENS_FILE_BYTES:
+        raise bad("is larger than 256 KB")
+    try:
+        found = json.loads(data.decode("utf-8-sig"))
+    except (ValueError, RecursionError) as problem:
+        raise bad(f"is not valid JSON ({problem})") from None
+    if not isinstance(found, dict):
+        raise bad("must hold a JSON object")
+    if unknown := sorted(found.keys() - {"screens", "command", "seconds"}):
+        raise bad(f"has an unknown key '{unknown[0][:40]}'. It may hold 'screens', 'command' and 'seconds'")
+    screens, command = found.get("screens"), found.get("command")
+    seconds = found.get("seconds", COMMAND_SECONDS)
+    if not isinstance(screens, list) or not 1 <= len(screens) <= MOST_SCREENS:
+        raise bad(f"'screens' must be a list of 1 to {MOST_SCREENS} names")
+    for name in screens:
+        if not isinstance(name, str) or not SCREEN_NAME.fullmatch(name):
+            raise bad(f"'{str(name)[:70]}' is not a screen name: use up to 60 letters, digits, _ and -")
+    if len(set(screens)) != len(screens):
+        raise bad("'screens' names one screen twice")
+    if not isinstance(command, list) or not 1 <= len(command) <= MOST_ARGUMENTS:
+        raise bad(f"'command' must be a list of 1 to {MOST_ARGUMENTS} texts, the program first")
+    for part in command:
+        # Printable only, so that what the approval shows is what runs.
+        if not isinstance(part, str) or len(part) > ARGUMENT_CHARS or not part.isprintable():
+            raise bad(f"each part of 'command' must be one line of at most {ARGUMENT_CHARS} "
+                      "printable characters")
+        if unknown := [word for word in PLACEHOLDER.findall(part) if word not in PLACEHOLDERS]:
+            raise bad(f"'command' has an unknown placeholder {{{unknown[0][:40]}}}")
+    if not command[0].strip() or set(PLACEHOLDER.findall(command[0])) - {"project"}:
+        raise bad("'command' must start with a program; only {project} may be used in it")
+    if not any("{out}" in part for part in command[1:]):
+        raise bad("'command' must say where to write the picture, with {out}")
+    if type(seconds) is not int or not 1 <= seconds <= MOST_COMMAND_SECONDS:
+        raise bad(f"'seconds' must be a whole number from 1 to {MOST_COMMAND_SECONDS}")
+    return {"screens": screens, "command": command, "seconds": seconds}
+
+
+def project_kind(project: Path) -> str | None:
+    """'file' for a companion-screens.json, which comes first; 'godot'; else None."""
+    if os.path.lexists(Path(project) / SCREENS_FILE):
+        return "file"
+    return "godot" if (Path(project) / "project.godot").is_file() else None
+
+
 def screen_names(project: Path) -> list[str]:
-    """The screens a project's tools/screenshots.gd can draw, read from its SCREENS array."""
+    """The screens of a project: those its companion-screens.json names, else those its
+    tools/screenshots.gd can draw, read from its SCREENS array."""
+    if config := project_config(project):
+        return config["screens"]
     try:
         text = (Path(project) / "tools" / "screenshots.gd").read_text(encoding="utf-8")
     except (OSError, ValueError):
@@ -311,8 +390,9 @@ def screen_names(project: Path) -> list[str]:
 
 def check_project(value: str) -> Path:
     folder = Path(value)
-    if not (folder / "project.godot").is_file():
-        raise StoreError(f"Not a Godot project (no project.godot in it): {folder}")
+    if not project_kind(folder):
+        raise StoreError(f"Not a folder {NAME} can draw screens from (it has no {SCREENS_FILE} and "
+                         f"no project.godot): {folder}")
     screen_names(folder)
     return folder.resolve()
 
@@ -343,7 +423,7 @@ def check_size(value: object) -> str:
 
 
 def kill_tree(process: subprocess.Popen) -> None:
-    """Ends Godot and what it started: the console exe runs a second process."""
+    """Ends a render's program and what it started: Godot's console exe runs a second process."""
     if os.name == "nt" and process.poll() is None:
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],
                        stdin=subprocess.DEVNULL, capture_output=True,
@@ -351,44 +431,200 @@ def kill_tree(process: subprocess.Popen) -> None:
     process.kill()
 
 
-def render(names: list[str], folder: Path, project: Path, godot: str, started=None,
-           size: str = SHOT_SIZES[0]) -> list[tuple[str, Path]]:
-    """Draws the screens into a folder outside the project. Needs a window.
+def not_approved(project: Path) -> StoreError:
+    return StoreError(
+        f"The command in {SCREENS_FILE} of {project} is not approved, so it was not run. Approve it "
+        f"in the {NAME} window: choose that folder in Settings, then press Add picture, tick a screen "
+        "and press Add screens.", 403)
 
-    `started` is given the Godot process, so that the caller can kill it.
-    """
-    names = check_screens(names, project)
-    size = check_size(size)
-    folder = Path(folder).resolve()
-    window = [] if size == SHOT_SIZES[0] else ["--window", size]
-    command = [godot, "--path", str(project), "-s", "tools/screenshots.gd",
-               "--", "--full", "--out", str(folder / "sheet.png"), *window, *names]
-    log = folder / "render.log"
 
-    def failed(why: str) -> StoreError:
-        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
-        return StoreError("\n".join([why, *lines[-TAIL:]]), 500)
+class _JobLimits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+                ("flags", ctypes.c_uint32), ("least_set", ctypes.c_size_t), ("most_set", ctypes.c_size_t),
+                ("processes", ctypes.c_uint32), ("affinity", ctypes.c_size_t),
+                ("priority", ctypes.c_uint32), ("scheduling", ctypes.c_uint32),
+                ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
 
+
+@contextlib.contextmanager
+def _contained(command: list[str] | str, **options):
+    """Popen, without a window, whose program and all that it starts end with this block. On Windows
+    a job object holds them, so that nothing left running keeps a file open."""
+    if os.name != "nt":
+        with subprocess.Popen(command, **options) as process:
+            yield process
+        return
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+    job = kernel32.CreateJobObjectW(None, None)
+    limits = _JobLimits(flags=0x2000)  # end all when the last handle closes, as when this program ends
+    kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
     try:
-        with open(log, "wb") as out, subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+        # Suspended until it is in the job, so that nothing it starts can be outside.
+        with subprocess.Popen(command, creationflags=subprocess.CREATE_NO_WINDOW | 0x4, **options) as process:
+            try:
+                kernel32.AssignProcessToJobObject(job, int(process._handle))
+                ntdll.NtResumeProcess(int(process._handle))
+                yield process
+            finally:
+                kernel32.TerminateJobObject(job, 1)
+    finally:
+        kernel32.CloseHandle(job)
+
+
+def _run(command: list[str] | str, log: Path, seconds: float, started, slow: str, cannot: str,
+         cwd: Path | None = None, env: dict | None = None) -> int:
+    """Runs a program without a window, its output in `log`, and ends all it started if it takes
+    too long. Answers its exit code."""
+    try:
+        with open(log, "wb") as out, _contained(
+                command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, cwd=cwd,
+                env=env) as process:
             try:
                 if started:
                     started(process)
-                code = process.wait(RENDER_SECONDS)
+                deadline = time.monotonic() + seconds
+                while True:
+                    try:
+                        return process.wait(max(0, min(0.2, deadline - time.monotonic())))
+                    except subprocess.TimeoutExpired:
+                        if os.fstat(out.fileno()).st_size > MOST_LOG_BYTES:
+                            kill_tree(process)
+                            raise _failed(f"Stopped: it wrote more than {MOST_LOG_BYTES >> 20} MB "
+                                          "of output", log) from None
+                        if time.monotonic() >= deadline:
+                            raise
             except BaseException:
                 kill_tree(process)
                 raise
     except subprocess.TimeoutExpired:
-        raise failed(f"Godot took more than {RENDER_SECONDS} seconds") from None
+        raise _failed(slow, log) from None
     except OSError as problem:
-        raise StoreError(f"Cannot start Godot ({command[0]}): {problem}\n"
-                         f"Choose the Godot program in Settings, or run: "
-                         f"{COMMAND} settings --godot PATH", 500) from None
+        raise StoreError(cannot.format(problem), 500) from None
+
+
+def _failed(why: str, log: Path) -> StoreError:
+    with open(log, "rb") as file:
+        file.seek(max(0, file.seek(0, os.SEEK_END) - TAIL_BYTES))
+        lines = file.read(TAIL_BYTES).decode("utf-8", "replace").splitlines()
+    return StoreError("\n".join([why, *lines[-TAIL:]]), 500)
+
+
+def find_program(name: str, project: Path) -> Path:
+    """The program a command starts with. A name with a folder in it is looked for from the project;
+    one without only in the folders of PATH, never in the current or the project folder."""
+    if name.rstrip(" .") != name:  # Windows drops these, which would hide what kind of file it is
+        raise StoreError(f"Not a program name: '{name}'")
+    if os.path.dirname(name):
+        folders = [project]
+    else:
+        folders = [Path(each) for each in os.environ.get("PATH", "").split(os.pathsep)
+                   if each and Path(each).is_absolute()]
+    if os.name != "nt":
+        endings = [""]
+    elif Path(name).suffix.lower() in PROGRAM_TYPES:
+        endings = [""]
+    else:
+        endings = list(PROGRAM_TYPES)
+    for folder in folders:
+        for ending in endings:
+            path = folder / (name + ending)
+            if path.is_file():
+                return path
+    raise StoreError(f"Cannot find the program '{name}' of {SCREENS_FILE}. It must be a .exe, .com, "
+                     ".bat or .cmd, on PATH or given with its folder.")
+
+
+def command_line(program: Path, arguments: list[str]) -> list[str] | str:
+    """What Popen is given. A batch file is run by cmd.exe, which reads its line its own way, so
+    characters that mean something to it are refused and every part is quoted."""
+    if program.suffix.lower() not in (".bat", ".cmd"):
+        return [str(program), *arguments]
+    parts = [str(program), *arguments]
+    for part in parts:
+        if CMD_UNSAFE & set(part):
+            found = "".join(sorted(CMD_UNSAFE & set(part))).strip()
+            raise StoreError(f"Not run: {program.name} is a batch file, and Windows would take "
+                             f"{found or 'a line break'} in this as part of a command: {part}")
+    # A backslash before the closing quote would be read by the program as part of it.
+    quoted = " ".join(f'"{part}{chr(92) * (len(part) - len(part.rstrip(chr(92))))}"' for part in parts)
+    shell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
+    # /d: no AutoRun. /v:off: ! stays itself. /s: only the outer quotes are taken off.
+    return f'"{shell}" /d /s /v:off /c "{quoted}"'
+
+
+def check_picture(path: Path) -> None:
+    """Raises unless the file is a whole PNG."""
+    with open(path, "rb") as file:
+        data = file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise StoreError("The picture is larger than 32 MB")
+    image_size(data)
+    if image_kind(data) != "png" or b"IEND" not in data[-64:]:
+        raise StoreError("Not a whole PNG picture")
+
+
+def _render_command(names: list[str], folder: Path, project: Path, config: dict, size: str,
+                    started) -> list[tuple[str, Path]]:
+    """Runs the project's command once for each screen, one after the other."""
+    program = find_program(config["command"][0].replace("{project}", str(project)), project)
+    width, height = size.split("x")
+    log, shots = folder / "render.log", []
+    # Or a batch file's bare "node" would be looked for in the project folder first.
+    env = dict(os.environ, NoDefaultCurrentDirectoryInExePath="1")
+    for number, name in enumerate(names):
+        out = folder / f"{number}.png"  # not the screen's name, which Windows might not take
+        values = {"name": name, "out": str(out), "width": width, "height": height,
+                  "project": str(project)}
+        arguments = [PLACEHOLDER.sub(lambda found: values[found[1]], part)
+                     for part in config["command"][1:]]
+        code = _run(command_line(program, arguments), log, config["seconds"], started,
+                    f"The command took more than {config['seconds']} seconds for '{name}'",
+                    f"Cannot start {program}: {{}}", project, env)
+        if code:
+            raise _failed(f"The command for '{name}' ended with {code}", log)
+        try:
+            check_picture(out)
+        except (OSError, StoreError) as problem:
+            why = "did not write it" if isinstance(problem, OSError) else str(problem)
+            raise _failed(f"No picture of '{name}': the command {why}", log) from None
+        shots.append((name, out))
+    return shots
+
+
+def render(names: list[str], folder: Path, project: Path, godot: str, started=None,
+           size: str = SHOT_SIZES[0], approved: list[str] | None = None) -> list[tuple[str, Path]]:
+    """Draws the screens into a folder outside the project: with the command of its
+    companion-screens.json, which must be the `approved` one, else in Godot, which needs a window.
+
+    `started` is given each process, so that the caller can kill it.
+    """
+    config = project_config(project)
+    names = check_screens(names, project)
+    size = check_size(size)
+    folder = Path(folder).resolve()
+    if config:
+        if approved != config["command"]:
+            raise not_approved(project)
+        if folder.is_relative_to(Path(project).resolve()):
+            raise StoreError("The folder for temporary files is inside the project, so nothing was run")
+        return _render_command(names, folder, Path(project), config, size, started)
+    window = [] if size == SHOT_SIZES[0] else ["--window", size]
+    command = [godot, "--path", str(project), "-s", "tools/screenshots.gd",
+               "--", "--full", "--out", str(folder / "sheet.png"), *window, *names]
+    log = folder / "render.log"
+    code = _run(command, log, RENDER_SECONDS, started, f"Godot took more than {RENDER_SECONDS} seconds",
+                f"Cannot start Godot ({godot}): {{}}\nChoose the Godot program in Settings, or run: "
+                f"{COMMAND} settings --godot PATH")
     shots = [(name, folder / f"sheet_{name}.png") for name in names]
     if code or not all(path.is_file() for _, path in shots):
-        raise failed(f"Godot exited with {code} without all the pictures")
+        raise _failed(f"Godot exited with {code} without all the pictures", log)
     return shots
 
 
@@ -417,6 +653,8 @@ def _check_pages(pages: object) -> None:
     for page in pages:
         need(isinstance(page, dict), "page")
         check_id(page.get("id"))
+        if page.get("capture") is not None:
+            check_id(page["capture"])
         need(isinstance(page.get("name"), str), "page name")
         need(positive(page.get("width")) and positive(page.get("height")), "page size")
         need(isinstance(page.get("layers"), list), "layers")
@@ -691,8 +929,36 @@ class Store:
             _write_json(self.root / "settings.json", settings)
         return settings
 
+    def approvals(self) -> dict:
+        """The commands the person said may run, by project folder. Only the window adds to them."""
+        return _read_object(self.root / "approvals.json")
+
+    def approved(self, project: Path) -> list[str] | None:
+        return self.approvals().get(os.path.normcase(str(project)))
+
+    def approval_needed(self, project: Path) -> dict | None:
+        """{"project", "command"} to show the person, if the project's command may not run yet."""
+        config = project_config(project)
+        if not config or self.approved(project) == config["command"]:
+            return None
+        return {"project": str(project), "command": config["command"]}
+
+    def approve(self, project: str, command: list) -> None:
+        """Records the person's yes to this command for this folder. For the window's bridge only:
+        no route and no command calls this. Refused if the file says something else by now."""
+        folder = check_project(project)
+        config = project_config(folder)
+        if not config or config["command"] != command:
+            raise StoreError(f"{SCREENS_FILE} has changed since it was shown, so nothing was "
+                             "approved. Try again.", 409)
+        with self.lock:
+            found = self.approvals()
+            found[os.path.normcase(str(folder))] = config["command"]
+            self.root.mkdir(parents=True, exist_ok=True)
+            _write_json(self.root / "approvals.json", found)
+
     def project(self, given: str | None = None) -> Path:
-        """The Godot project to draw screens from: the one given, else the setting."""
+        """The project to draw screens from: the one given, else the setting."""
         value = given or self.settings()["project"]
         if not value:
             raise StoreError(NO_PROJECT, 409)
@@ -755,11 +1021,14 @@ class Store:
             raise StoreError("No such sketch", 404) from None
 
     def create(self, title: str, ask: dict | None = None,
-               pictures: list[tuple] | None = None) -> dict:
+               pictures: list[tuple] | None = None, captures: list[str] | None = None) -> dict:
         """A new sketch with one page per (name, picture) or (name, picture, note).
-        None for pictures means no pages."""
+        None for pictures means no pages. `captures` are what an AI asks the person to capture."""
         if not isinstance(title, str):
             raise StoreError("'title' must be text")
+        asked = [check_note(text).strip() for text in captures or []]
+        if len(asked) > MOST_CAPTURES or not all(asked):
+            raise StoreError(f"Ask for at most {MOST_CAPTURES} captures, each with some text")
         sizes = [image_size(data) for _, data, *_ in pictures or []]
         notes = [check_note(note[0]) if note and note[0] is not None else None
                  for _, _, *note in pictures or []]
@@ -775,6 +1044,8 @@ class Store:
         stamp = now()
         sketch = {"id": sketch_id, "title": title.strip() or "Untitled", "created": stamp,
                   "updated": stamp, "revision": 1, "notes": "", "ask": ask, "pages": pages}
+        if asked:
+            sketch["captures"] = [{"id": f"c{i + 1}", "text": text} for i, text in enumerate(asked)]
         _write_json(self.folder(sketch_id) / "sketch.json", sketch)
         return sketch
 
@@ -917,6 +1188,10 @@ class Store:
             if not pages and not sketch["ask"]:
                 raise StoreError("There is nothing to send")
 
+            # Which capture request each saved page answers.
+            asked = {item["id"]: item["text"] for item in sketch.get("captures") or []}
+            answers = {page["id"]: asked.get(page.get("capture")) for page in sketch["pages"]}
+
             # Every picture is found before anything is made.
             copies, listed, used = [], [], set()
             for page in pages:
@@ -946,6 +1221,8 @@ class Store:
                     copies.append((source, files[kind]))
                 listed.append({"id": page.get("id"), "name": page["name"], "note": note,
                                "marked": marked, "layers": layers, **files})
+                if isinstance(page.get("id"), str) and answers.get(page["id"]):
+                    listed[-1]["capture"] = answers[page["id"]]
                 if pins:  # their places mean nothing without the size of the picture
                     width, height = image_size(source.read_bytes())
                     listed[-1].update(pins=pins, size=f"{width}x{height}")
@@ -1027,6 +1304,8 @@ def _brief(sketch: dict, target: str, choice: str | None, notes: str,
     labels, left = _labels(sketch["pages"], pages)
     for number, (page, label) in enumerate(zip(pages, labels), 1):
         lines += ["", f"## {number} of {len(pages)}: {label}"]
+        if page.get("capture"):
+            lines += ["Answers your capture request:", *_quoted(page["capture"])]
         lines += ["Note:", *_quoted(page["note"])] if page["note"].strip() else ["No note"]
         if page.get("pins"):
             lines += [f"Picture size: {page['size']}", "Pins:", *map(_pin_line, page["pins"])]

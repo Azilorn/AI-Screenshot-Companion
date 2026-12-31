@@ -1,0 +1,376 @@
+"""AI-Screenshot-Companion.exe: the page in a window of its own. docs/design.md describes it.
+
+Built by build.py. Run unbuilt with the build's Python:
+    build/venv/Scripts/python.exe app.py [--sketch ID]
+"""
+
+import argparse
+import ctypes
+import json
+import os
+import signal
+import sys
+import tempfile
+import threading
+import traceback
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+import control
+import server
+import store
+
+TITLE = store.NAME
+MIN_SIZE = (380, 500)
+FIRST_SHARE = 0.8  # of the screen
+PAGE_SECONDS = 90  # for the page to save or change sketch; its own requests stop at 60
+ERROR_ALREADY_EXISTS = 183
+
+
+class Log:
+    """Stands in for stdout and stderr, which a windowed program does not have."""
+
+    def __init__(self, sketches: store.Store) -> None:
+        self.sketches = sketches
+
+    def write(self, text: str) -> int:
+        if text:
+            self.sketches.log(text)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+def message(text: str) -> None:
+    ctypes.windll.user32.MessageBoxW(None, text, TITLE, 0x30 | 0x10000)  # warning, in front
+
+
+def set_dpi_aware() -> None:
+    """Per monitor, before any window: pywebview would settle for system-wide."""
+    user32 = ctypes.windll.user32
+    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # per monitor, version 2
+
+
+def only_instance(name: str) -> bool:
+    """True for the first one; the mutex lives as long as the process."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CreateMutexW(None, False, name)
+    return ctypes.get_last_error() != ERROR_ALREADY_EXISTS
+
+
+def mutex_name(sketches: store.Store, port: int) -> str:
+    return f"Local\\{store.NAME}-{port}-{sketches.key}"
+
+
+def hand_over(sketches: store.Store, port: int, sketch_id: str | None, seconds: float = 30) -> bool:
+    """Gives the first instance the sketch and brings it to the front."""
+    deadline = threading.Event()
+    timer = threading.Timer(seconds, deadline.set)
+    timer.daemon = True
+    timer.start()
+    while not deadline.wait(0.2):
+        window = control.running(sketches, port)
+        if window and window.get("ready"):
+            # Only the program the user just started may give the focus away.
+            ctypes.windll.user32.AllowSetForegroundWindow(window["pid"])
+            try:
+                control.post(window, "/api/app/open", {"sketch": sketch_id})
+            except store.StoreError as problem:
+                message(str(problem))
+            return True
+    return False
+
+
+def page_server(sketches: store.Store, port: int) -> server.SketchServer | None:
+    """A new server for the page, or None to use this program's server already there."""
+    if control.sketch_server_on(sketches, port):
+        return None
+    try:
+        return server.SketchServer(("127.0.0.1", port), sketches)
+    except OSError as problem:
+        if control.sketch_server_on(sketches, port):
+            return None  # it started just now
+        raise store.StoreError(
+            f"Port {port} is used by another program, so {store.NAME} cannot start.\n\n"
+            f"Close that program, or set PORT to another number.\n\n({problem})") from None
+
+
+def fit_geometry(saved: dict | None, screens: list[tuple[int, int, int, int]]) -> dict:
+    """Where the window goes. `screens` are work areas (x, y, width, height), primary first."""
+    def on_screen(x: int, y: int, width: int) -> bool:
+        # Enough of the title bar to take hold of it.
+        return any(min(x + width, sx + sw) - max(x, sx) >= 100 and sy - 10 <= y <= sy + sh - 30
+                   for sx, sy, sw, sh in screens)
+
+    sx, sy, sw, sh = screens[0]
+    width, height = round(sw * FIRST_SHARE), round(sh * FIRST_SHARE)
+    place = {"x": sx + (sw - width) // 2, "y": sy + (sh - height) // 2,
+             "width": width, "height": height, "maximized": False}
+    saved = saved or {}
+
+    def number(key: str) -> int:
+        value = saved.get(key)
+        return int(value) if type(value) in (int, float) and abs(value) < 100000 else place[key]
+
+    x, y, w, h = (number(key) for key in ("x", "y", "width", "height"))
+    w, h = w if w > 0 else width, h if h > 0 else height
+    place["maximized"] = saved.get("maximized") is True
+    if on_screen(x, y, w):
+        place.update(x=x, y=y, width=w, height=h)
+    else:  # its monitor is gone: same size, in the middle of the first one
+        w, h = min(w, sw), min(h, sh)
+        place.update(x=sx + (sw - w) // 2, y=sy + (sh - h) // 2, width=w, height=h)
+    return place
+
+
+class Window:
+    """The window, and what the control server asks of it."""
+
+    def __init__(self, sketches: store.Store, url: str) -> None:
+        import webview
+
+        self.sketches = sketches
+        self.url = url
+        self.ready = threading.Event()
+        self.may_close = False
+        self.saving = threading.Lock()
+        self.window = webview.create_window(
+            TITLE, url, min_size=MIN_SIZE, background_color="#16171a", text_select=True,
+            maximized=(sketches.window_geometry() or {}).get("maximized") is True)
+        self.window.events.before_show += self.on_before_show
+        self.window.events.loaded += self.on_loaded
+        self.window.events.closing += self.on_closing
+
+        def browse(kind: str) -> str | None:
+            """The page's Browse buttons in Settings: a folder for the project, else a program."""
+            if kind == "project":
+                found = self.window.create_file_dialog(webview.FileDialog.FOLDER)
+            else:
+                found = self.window.create_file_dialog(
+                    webview.FileDialog.OPEN, file_types=("Programs (*.exe)", "All files (*.*)"))
+            return found[0] if found else None
+
+        self.window.expose(browse)
+
+    # ---- on the window's own thread
+
+    def on_before_show(self) -> None:
+        from System.Drawing import Rectangle
+        from System.Windows.Forms import FormStartPosition, FormWindowState, Screen
+
+        form = self.window.native
+        screens = sorted(Screen.AllScreens, key=lambda s: not s.Primary)
+        areas = [(a.X, a.Y, a.Width, a.Height) for a in (s.WorkingArea for s in screens)]
+        place = fit_geometry(self.sketches.window_geometry(), areas)
+        form.WindowState = FormWindowState.Normal
+        form.StartPosition = FormStartPosition.Manual
+        form.Bounds = Rectangle(place["x"], place["y"], place["width"], place["height"])
+        if place["maximized"]:
+            form.WindowState = FormWindowState.Maximized
+
+    def remember_geometry(self) -> None:
+        from System.Windows.Forms import FormWindowState
+
+        form = self.window.native
+        bounds = form.Bounds if form.WindowState == FormWindowState.Normal else form.RestoreBounds
+        maximized = form.WindowState == FormWindowState.Maximized
+        if form.WindowState == FormWindowState.Minimized:
+            previous = self.sketches.window_geometry() or {}
+            maximized = bool(previous.get("maximized"))
+        self.sketches.set_window_geometry({"x": bounds.X, "y": bounds.Y, "width": bounds.Width,
+                                           "height": bounds.Height, "maximized": maximized})
+
+    def on_closing(self):
+        """False keeps the window open. The page must not be asked anything from here."""
+        try:
+            self.remember_geometry()
+        except Exception:
+            traceback.print_exc()
+        if self.may_close or not self.ready.is_set():
+            return True
+        threading.Thread(target=self.close_by_hand, daemon=True).start()
+        return False
+
+    # ---- on other threads
+
+    def on_loaded(self) -> None:
+        try:
+            self.on_window_thread(self.set_up_web_view)
+        except Exception:
+            traceback.print_exc()
+        self.ready.set()
+
+    def on_window_thread(self, action) -> None:
+        from System import Action
+
+        self.window.native.Invoke(Action(action))
+
+    def set_up_web_view(self) -> None:
+        if getattr(self, "set_up", False):
+            return
+        self.set_up = True
+        from Microsoft.Web.WebView2.Core import CoreWebView2PermissionKind, CoreWebView2PermissionState
+
+        view = self.window.native.browser.webview
+        # The page has its own size setting; the browser's zoom would fight it.
+        view.CoreWebView2.Settings.IsZoomControlEnabled = False
+        ours = self.url.split("/?")[0].rstrip("/") + "/"
+
+        def allow_clipboard(_, args) -> None:
+            if args.PermissionKind == CoreWebView2PermissionKind.ClipboardRead \
+                    and str(args.Uri).startswith(ours):
+                args.State = CoreWebView2PermissionState.Allow
+
+        self.permission_handler = allow_clipboard
+        view.CoreWebView2.PermissionRequested += allow_clipboard
+
+    def page(self, expression: str) -> object:
+        """What a promise in the page resolves to."""
+        done = threading.Event()
+        found: list = []
+
+        def answered(value) -> None:
+            found.append(value)
+            done.set()
+
+        self.window.evaluate_js(
+            f"(async () => {expression})().then((value) => ({{value}}),"
+            " (error) => ({error: String((error && error.message) || error)}))", answered)
+        if not done.wait(PAGE_SECONDS):
+            raise store.StoreError("The window did not answer", 504)
+        value = found[0]
+        if isinstance(value, str):
+            value = json.loads(value)
+        if "error" in value:
+            raise store.StoreError(value["error"], 409)
+        return value.get("value")
+
+    def save(self) -> None:
+        try:
+            # A page that is not ours, such as an error page, has nothing to save.
+            self.page("typeof appSave === 'function' && appSave()")
+        except store.StoreError as problem:
+            raise store.StoreError(f"Not saved, so {store.NAME} stays open: {problem}", problem.status) from None
+
+    def status(self) -> dict:
+        current = None
+        if self.ready.is_set():
+            current = self.window.evaluate_js("typeof doc === 'object' ? doc.id : null")
+        return {"window": True, "ready": self.ready.is_set(), "sketch": current}
+
+    def open(self, sketch_id: str | None) -> None:
+        if not self.ready.wait(PAGE_SECONDS):
+            raise store.StoreError("The window is not ready", 504)
+        if sketch_id is not None:
+            with self.saving:
+                self.page(f"appOpen({json.dumps(sketch_id)})")
+        self.to_front()
+
+    def to_front(self) -> None:
+        def front() -> None:
+            user32 = ctypes.windll.user32
+            handle = ctypes.c_void_p(self.window.native.Handle.ToInt64())
+            if user32.IsIconic(handle):
+                user32.ShowWindow(handle, 9)  # restore
+            user32.SetForegroundWindow(handle)
+            for above in (-1, -2):  # on top and off again, if the focus was refused
+                user32.SetWindowPos(handle, ctypes.c_void_p(above), 0, 0, 0, 0, 0x43)
+
+        self.on_window_thread(front)
+
+    def close(self) -> None:
+        """By command: saves or raises, never forces."""
+        if not self.ready.wait(PAGE_SECONDS):
+            raise store.StoreError("The window is not ready", 504)
+        with self.saving:
+            self.save()
+            self.may_close = True
+        # After the answer has gone out.
+        threading.Timer(0.3, self.window.destroy).start()
+
+    def close_by_hand(self) -> None:
+        if not self.saving.acquire(blocking=False):
+            return  # already closing
+        try:
+            self.save()
+            self.may_close = True
+            self.window.destroy()
+        except store.StoreError as problem:
+            print(problem, file=sys.stderr)
+            self.window.evaluate_js(
+                "document.querySelectorAll('dialog[open]').forEach((d) => d.close());"
+                f"question({json.dumps(str(problem))}, [['OK', true]]); true")
+        finally:
+            self.saving.release()
+
+
+def run(sketches: store.Store, port: int, sketch_id: str | None) -> int:
+    pages = page_server(sketches, port)
+    servers = [pages] if pages else []
+    serving = []
+    try:
+        import webview
+
+        webview.settings["ALLOW_DOWNLOADS"] = True
+        query = f"?sketch={sketch_id}" if sketch_id else ""
+        window = Window(sketches, f"http://localhost:{port}/{query}")
+        servers.append(server.SketchServer(("127.0.0.1", 0), sketches, app=window))
+        for each in servers:
+            threading.Thread(target=each.serve_forever, daemon=True).start()
+            serving.append(each)
+        sketches.set_app_state(port, {"pid": os.getpid(), "control": servers[-1].server_address[1]})
+        webview.start(private_mode=False, storage_path=str(sketches.root / "webview"))
+    finally:
+        sketches.set_app_state(port, None)
+        for each in servers:
+            if each in serving:
+                each.shutdown()  # waits for ever on one that never served
+            each.server_close()  # also ends a render
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    set_dpi_aware()
+    try:
+        store.move_old_data()
+        sketches = store.Store()
+        sketches.reach()
+    except (store.StoreError, OSError) as problem:
+        message(str(problem))  # before the log, which lives in that folder
+        return 1
+    sys.stdout = sys.stderr = Log(sketches)
+    try:
+        parser = argparse.ArgumentParser(prog=store.NAME)
+        parser.add_argument("--sketch", metavar="ID")
+        args = parser.parse_args(argv)
+        if args.sketch is not None:
+            store.check_id(args.sketch)
+        port = store.port()
+        if not only_instance(mutex_name(sketches, port)):
+            if hand_over(sketches, port, args.sketch):
+                return 0
+            message(f"{store.NAME} is already running but does not answer.")
+            return 1
+        server.clear_stale_shots(Path(tempfile.gettempdir()))
+        signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
+        return run(sketches, port, args.sketch)
+    except store.StoreError as problem:
+        print(problem, file=sys.stderr)
+        message(str(problem))
+        return 1
+    except SystemExit:
+        raise
+    except BaseException as problem:
+        traceback.print_exc()
+        message(f"{store.NAME} stopped: {problem}\n\nSee {sketches.root / 'app.log'}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

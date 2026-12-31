@@ -1,0 +1,3311 @@
+'use strict';
+
+// The AI-Screenshot-Companion page. The document format and routes are in docs/design.md.
+// Objects in a layer are never changed in place: an edit replaces the object. That keeps
+// undo snapshots cheap and lets the layer cache see what changed by comparing references.
+
+const $ = (id) => document.getElementById(id);
+const view = $('view');
+const vctx = view.getContext('2d');
+const stage = $('stage');
+const editor = $('text-editor');
+
+const FONT = 'system-ui, sans-serif';
+const LINE = 1.25;
+const HISTORY_LIMIT = 200;
+const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+const QUICK_COLORS = ['#e5383b', '#f8961e', '#ffd60a', '#38b000', '#0096c7', '#3a5bd9', '#9d4edd', '#ffffff', '#000000'];
+const TOOL_KEYS = { v: 'select', p: 'pen', k: 'highlight', e: 'erase', f: 'fill', l: 'line', a: 'arrow', b: 'box', o: 'ellipse', t: 'text', n: 'pin', i: 'pick', m: 'area', h: 'pan' };
+const SIZES = {
+  pen: [1, 60, 5], highlight: [6, 100, 22], erase: [4, 160, 30], line: [1, 30, 4], arrow: [1, 30, 6], box: [1, 30, 4],
+  ellipse: [1, 30, 4], text: [10, 160, 28], pin: [14, 80, 30],
+};
+
+function readStored(key, fallback) {
+  try {
+    const value = JSON.parse(localStorage.getItem('sketch.' + key));
+    return value === null ? fallback : value;
+  } catch {
+    return fallback;
+  }
+}
+
+function store(key, value) {
+  try {
+    localStorage.setItem('sketch.' + key, JSON.stringify(value));
+  } catch {
+    // Preferences only; drawing works without them.
+  }
+}
+
+// The interface grows with the window, times the user's own setting. Sizes in style.css are
+// rem. CSS pixels are measured, so Windows scaling is not counted twice.
+const UI_SIZES = [80, 90, 100, 110, 125, 150, 175, 200];
+let uiScale = 1;
+const px = (value) => value * uiScale;
+
+const ui = {
+  uiSize: UI_SIZES.includes(readStored('uiSize', 100)) ? readStored('uiSize', 100) : 100,
+  tool: 'pen',
+  lastTool: 'pen',
+  color: readStored('color', '#e5383b'), // color 1: left button
+  color2: readStored('color2', '#ffffff'), // color 2: right button and shape fill
+  slot: 1, // which of the two the picker and swatches change
+  shapeStyle: readStored('shapeStyle', 'outline'),
+  tolerance: readStored('tolerance', 32),
+  clip: null, // {x, y, w, h, canvas} of the last copied area
+  pointer: null,
+  recent: readStored('recent', []),
+  sizes: readStored('sizes', {}),
+  pageId: null,
+  layerId: null,
+  selection: null, // {layerId, id}
+  area: null, // {x, y, w, h}
+  zoom: 1,
+  panX: 0,
+  panY: 0,
+  fitted: true,
+  space: false,
+  hover: null,
+};
+
+function blankDoc() {
+  return { id: null, title: '', revision: 0, notes: '', ask: null, pages: [] };
+}
+
+let doc = blankDoc();
+
+const newId = (prefix) => prefix + Math.random().toString(36).slice(2, 10);
+const page = () => doc.pages.find((p) => p.id === ui.pageId) || null;
+const layer = () => (page() ? page().layers.find((l) => l.id === ui.layerId) || null : null);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const round = (v) => Math.round(v * 10) / 10;
+
+// ---------------------------------------------------------------- images
+
+// Keyed by the name used in the document: the server's file name for loaded pictures, or
+// "local-..." for new ones. `remote` maps a sketch ID to the file name the server gave it.
+const images = new Map();
+let imageGeneration = 0;
+
+function addImage(key, url, blob) {
+  const entry = { key, url, blob, img: new Image(), loaded: false, remote: {} };
+  entry.ready = new Promise((resolve, reject) => {
+    entry.img.onload = () => {
+      entry.loaded = true;
+      imageGeneration += 1;
+      requestRender();
+      scheduleThumbs();
+      resolve(entry);
+    };
+    entry.img.onerror = () => reject(new Error('A picture could not be loaded.'));
+  });
+  entry.ready.catch((error) => toast(error.message));
+  entry.img.src = url;
+  images.set(key, entry);
+  return entry;
+}
+
+// A picture made on the page, usable at once. It is turned into a file when the sketch is saved.
+function canvasImage(canvas) {
+  const key = newId('local-');
+  images.set(key, { key, url: canvas.toDataURL('image/png'), blob: null, img: canvas, loaded: true, ready: Promise.resolve(), remote: {} });
+  return key;
+}
+
+function cropCanvas(source, rect) {
+  const canvas = makeCanvas(rect.w, rect.h);
+  canvas.getContext('2d').drawImage(source, -rect.x, -rect.y);
+  return canvas;
+}
+
+const picturesReady = (pages) => Promise.all([...imageKeys(pages)].map((key) => images.get(key).ready));
+
+// The server takes PNG, JPEG and WebP; anything else is redrawn as PNG.
+async function addBlob(blob) {
+  let data = blob;
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(data.type)) {
+    const bitmap = await createImageBitmap(data);
+    const canvas = makeCanvas(bitmap.width, bitmap.height);
+    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    data = await canvasBlob(canvas);
+  }
+  if (data.size > MAX_IMAGE_BYTES) throw new Error('That picture is over 32 MB.');
+  const entry = addImage(newId('local-'), URL.createObjectURL(data), data);
+  await entry.ready;
+  return entry;
+}
+
+function imageKeys(pages) {
+  const keys = new Set();
+  for (const p of pages) {
+    for (const l of p.layers) {
+      if (l.image) keys.add(l.image);
+      for (const o of l.objects) if (o.type === 'image') keys.add(o.image);
+    }
+  }
+  return keys;
+}
+
+// ---------------------------------------------------------------- drawing objects
+
+function makeCanvas(width, height) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
+
+function canvasBlob(canvas) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('The picture could not be made.'))), 'image/png');
+  });
+}
+
+const widthAt = (size, pressure) => Math.max(0.5, size * (0.4 + 1.2 * pressure));
+
+function drawStroke(ctx, points, size, varying) {
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  if (points.length === 1) {
+    ctx.beginPath();
+    ctx.arc(points[0][0], points[0][1], (varying ? widthAt(size, points[0][2]) : size) / 2, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+  // Curves run between the midpoints, with each recorded point as the control point.
+  let from = points[0];
+  for (let i = 1; i < points.length; i += 1) {
+    const p = points[i];
+    const last = i === points.length - 1;
+    const next = last ? p : points[i + 1];
+    const to = last ? p : [(p[0] + next[0]) / 2, (p[1] + next[1]) / 2];
+    ctx.lineWidth = varying ? widthAt(size, p[2]) : size;
+    ctx.beginPath();
+    ctx.moveTo(from[0], from[1]);
+    ctx.quadraticCurveTo(p[0], p[1], to[0], to[1]);
+    ctx.stroke();
+    from = to;
+  }
+}
+
+// One path stroked once, so a stroke does not get darker where it crosses itself.
+function drawHighlight(ctx, points, size) {
+  ctx.globalAlpha = 0.4;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = size;
+  ctx.beginPath();
+  if (points.length === 1) {
+    ctx.arc(points[0][0], points[0][1], size / 2, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+  ctx.moveTo(points[0][0], points[0][1]);
+  for (let i = 1; i < points.length - 1; i += 1) {
+    const p = points[i];
+    ctx.quadraticCurveTo(p[0], p[1], (p[0] + points[i + 1][0]) / 2, (p[1] + points[i + 1][1]) / 2);
+  }
+  ctx.lineTo(points[points.length - 1][0], points[points.length - 1][1]);
+  ctx.stroke();
+}
+
+const textFont = (size) => `600 ${size}px ${FONT}`;
+const measureCtx = makeCanvas(1, 1).getContext('2d');
+
+function textSize(o) {
+  measureCtx.font = textFont(o.size);
+  const lines = String(o.text).split('\n');
+  const width = Math.max(o.size / 2, ...lines.map((line) => measureCtx.measureText(line).width));
+  return { w: width, h: lines.length * o.size * LINE };
+}
+
+function isDark(hex) {
+  const [r, g, b] = hexToRgb(hex) || [0, 0, 0];
+  return r * 0.299 + g * 0.587 + b * 0.114 < 150;
+}
+
+// Where a pin's arrow ends. Null when there is none to see: a plain pin, or a tip inside or
+// right at the number's circle.
+function tipOf(o) {
+  if (o.x2 === undefined || Math.hypot(o.x2 - o.x, o.y2 - o.y) <= o.size * 0.75) return null;
+  return { x: o.x2, y: o.y2 };
+}
+
+// A pin whose tip was dropped back on its number is a plain pin again.
+function settlePin(o) {
+  if (o.type !== 'pin' || tipOf(o)) return o;
+  const { x2, y2, ...plain } = o;
+  return plain;
+}
+
+const pinEdge = (o) => Math.max(1.5, o.size / 14); // the outline of the number and of its arrow
+const pinContrast = (o) => (isDark(o.color) ? '#fff' : '#000');
+
+// Round dots from the number's circle to an arrowhead whose outline ends exactly on the tip.
+function drawPinArrow(ctx, o, tip) {
+  const angle = Math.atan2(tip.y - o.y, tip.x - o.x);
+  const length = Math.hypot(tip.x - o.x, tip.y - o.y);
+  const dot = o.size * 0.07;
+  const head = o.size * 0.5;
+  const spread = 0.45;
+  ctx.lineWidth = pinEdge(o);
+  ctx.strokeStyle = pinContrast(o);
+  const paint = () => {
+    ctx.stroke(); // the fill covers the inner half
+    ctx.fill();
+  };
+  for (let d = o.size / 2 + dot + pinEdge(o) / 2; d <= length - head - dot; d += o.size * 0.32) {
+    ctx.beginPath();
+    ctx.arc(o.x + Math.cos(angle) * d, o.y + Math.sin(angle) * d, dot, 0, Math.PI * 2);
+    paint();
+  }
+  const back = pinEdge(o) / 2 / Math.sin(spread);
+  const x = tip.x - Math.cos(angle) * back;
+  const y = tip.y - Math.sin(angle) * back;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  for (const side of [-1, 1]) ctx.lineTo(x - Math.cos(angle + side * spread) * head, y - Math.sin(angle + side * spread) * head);
+  ctx.closePath();
+  paint();
+}
+
+function drawObject(ctx, o) {
+  ctx.save();
+  ctx.strokeStyle = o.color || '#000';
+  ctx.fillStyle = o.color || '#000';
+  ctx.lineWidth = o.size;
+  if (o.type === 'pen') {
+    drawStroke(ctx, o.points, o.size, true);
+  } else if (o.type === 'highlight') {
+    drawHighlight(ctx, o.points, o.size);
+  } else if (o.type === 'erase') {
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.strokeStyle = '#000';
+    ctx.fillStyle = '#000';
+    if (o.rect) ctx.fillRect(...o.rect);
+    else drawStroke(ctx, o.points, o.size, false);
+  } else if (o.type === 'line') {
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(o.x1, o.y1);
+    ctx.lineTo(o.x2, o.y2);
+    ctx.stroke();
+  } else if (o.type === 'arrow') {
+    const angle = Math.atan2(o.y2 - o.y1, o.x2 - o.x1);
+    const length = Math.hypot(o.x2 - o.x1, o.y2 - o.y1);
+    const head = Math.min(Math.max(12, o.size * 3.5), length);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(o.x1, o.y1);
+    ctx.lineTo(o.x2 - Math.cos(angle) * head * 0.8, o.y2 - Math.sin(angle) * head * 0.8);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(o.x2, o.y2);
+    for (const side of [-1, 1]) {
+      ctx.lineTo(o.x2 - Math.cos(angle + side * 0.45) * head, o.y2 - Math.sin(angle + side * 0.45) * head);
+    }
+    ctx.closePath();
+    ctx.fill();
+  } else if (o.type === 'box' || o.type === 'ellipse') {
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    if (o.type === 'box') ctx.rect(Math.min(o.x1, o.x2), Math.min(o.y1, o.y2), Math.abs(o.x2 - o.x1), Math.abs(o.y2 - o.y1));
+    else ctx.ellipse((o.x1 + o.x2) / 2, (o.y1 + o.y2) / 2, Math.abs(o.x2 - o.x1) / 2, Math.abs(o.y2 - o.y1) / 2, 0, 0, Math.PI * 2);
+    if (o.fill) {
+      ctx.fillStyle = o.fill;
+      ctx.fill();
+    }
+    if (o.outline !== false) ctx.stroke();
+  } else if (o.type === 'text') {
+    ctx.font = textFont(o.size);
+    ctx.textBaseline = 'top';
+    String(o.text).split('\n').forEach((line, i) => {
+      ctx.fillText(line, o.x, o.y + i * o.size * LINE + o.size * (LINE - 1) / 2);
+    });
+  } else if (o.type === 'pin') {
+    const tip = tipOf(o);
+    if (tip) drawPinArrow(ctx, o, tip); // first, so the number stays on top
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, o.size / 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = pinEdge(o);
+    ctx.strokeStyle = pinContrast(o);
+    ctx.stroke();
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.font = `700 ${o.size * 0.55}px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(o.number), o.x, o.y + o.size * 0.03);
+  } else if (o.type === 'image') {
+    const entry = images.get(o.image);
+    if (o.canvas) ctx.drawImage(o.canvas, o.x, o.y);
+    else if (entry && entry.loaded) ctx.drawImage(entry.img, o.x, o.y, o.width, o.height);
+  }
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- layer cache and rendering
+
+const layerCache = new Map();
+
+// The layer's composed canvas, redrawn only when its content changed.
+function composeLayer(p, l, hiddenId) {
+  const key = p.id + '/' + l.id;
+  let cache = layerCache.get(key);
+  if (!cache || cache.canvas.width !== p.width || cache.canvas.height !== p.height) {
+    cache = { canvas: makeCanvas(p.width, p.height), refs: null };
+    layerCache.set(key, cache);
+  }
+  const objects = hiddenId ? l.objects.filter((o) => o.id !== hiddenId) : l.objects;
+  const same = cache.refs && cache.image === l.image && cache.generation === imageGeneration
+    && cache.refs.length <= objects.length && cache.refs.every((o, i) => o === objects[i]);
+  const ctx = cache.canvas.getContext('2d');
+  let start = same ? cache.refs.length : 0;
+  if (!same) {
+    ctx.clearRect(0, 0, p.width, p.height);
+    const base = l.image && images.get(l.image);
+    if (base && base.loaded) ctx.drawImage(base.img, 0, 0);
+  }
+  for (; start < objects.length; start += 1) drawObject(ctx, objects[start]);
+  cache.refs = objects.slice();
+  cache.image = l.image;
+  cache.generation = imageGeneration;
+  return cache.canvas;
+}
+
+let scratch = null;
+
+// Draws a whole page in page pixels: used for the screen, copying, exporting, sending and picking.
+function drawPage(ctx, p, live, hiddenId) {
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, p.width, p.height);
+  for (const l of p.layers) {
+    if (!l.visible) continue;
+    let canvas = composeLayer(p, l, hiddenId);
+    if (live && live.layerId === l.id) {
+      // The stroke in progress is drawn over a copy, so an eraser only touches this layer.
+      if (!scratch || scratch.width !== p.width || scratch.height !== p.height) scratch = makeCanvas(p.width, p.height);
+      const sctx = scratch.getContext('2d');
+      sctx.clearRect(0, 0, p.width, p.height);
+      sctx.drawImage(canvas, 0, 0);
+      for (const object of live.objects) drawObject(sctx, object);
+      canvas = scratch;
+    }
+    ctx.globalAlpha = l.opacity;
+    ctx.drawImage(canvas, 0, 0);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function flatten(p, area) {
+  const rect = area || { x: 0, y: 0, w: p.width, h: p.height };
+  const canvas = makeCanvas(rect.w, rect.h);
+  const ctx = canvas.getContext('2d');
+  ctx.translate(-rect.x, -rect.y);
+  drawPage(ctx, p);
+  return canvas;
+}
+
+// flatten() for a picture that is used once: the full-size canvases it had to make for a page
+// that is not on the canvas are let go again.
+function flattenOnce(p) {
+  const kept = new Set(layerCache.keys());
+  const canvas = flatten(p);
+  if (p.id !== ui.pageId) for (const key of [...layerCache.keys()]) if (!kept.has(key)) layerCache.delete(key);
+  return canvas;
+}
+
+// ---------------------------------------------------------------- what a page holds for review
+
+// The picture the page started from, sent as its original.
+const baseLayer = (p) => p.layers.find((l) => l.image && l.name === 'Screenshot') || p.layers.find((l) => l.image && l.locked);
+
+// The base picture itself does not count, but strokes on its layer do.
+function isMarked(p) {
+  const base = baseLayer(p);
+  return p.layers.some((l) => l.visible && Boolean(l.objects.length || (l !== base && l.image)));
+}
+
+// At least a quarter of the number's circle is on the page and has not been erased since.
+function pinShows(p, later, o) {
+  const x = Math.floor(o.x - o.size / 2) - 1;
+  const y = Math.floor(o.y - o.size / 2) - 1;
+  const side = Math.ceil(o.size) + 3;
+  const ctx = makeCanvas(side, side).getContext('2d');
+  ctx.translate(-x, -y);
+  const painted = () => ctx.getImageData(0, 0, side, side).data.reduce((n, v, i) => n + (i % 4 === 3 && v > 127 ? 1 : 0), 0);
+  drawObject(ctx, { ...o, x2: undefined });
+  const whole = painted();
+  for (const eraser of later) if (eraser.type === 'erase') drawObject(ctx, eraser);
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.fillRect(0, 0, p.width, p.height);
+  return painted() * 4 >= whole;
+}
+
+// The pins of a page as a send lists them in text.
+function pinsOf(p) {
+  const pins = [];
+  for (const l of p.layers) {
+    if (!l.visible) continue;
+    l.objects.forEach((o, i) => {
+      if (o.type !== 'pin' || !pinShows(p, l.objects.slice(i + 1), o)) return;
+      const tip = tipOf(o);
+      pins.push({ number: o.number, x: Math.round(o.x), y: Math.round(o.y), ...(tip && { x2: Math.round(tip.x), y2: Math.round(tip.y) }) });
+    });
+  }
+  return pins.sort((a, b) => a.number - b.number);
+}
+
+// A saved picture is named by its content, so it keeps that name through saving and reloading.
+const pictureName = (key) => (key && images.has(key) && Object.values(images.get(key).remote)[0]) || key || null;
+
+function hash(text) {
+  let a = 0x811c9dc5;
+  let b = 0x01000193;
+  for (let i = 0; i < text.length; i += 1) {
+    a = Math.imul(a ^ text.charCodeAt(i), 0x01000193);
+    b = Math.imul(b ^ text.charCodeAt(i), 0x5bd1e995);
+  }
+  return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0');
+}
+
+const objectPrints = new WeakMap(); // objects are never changed in place
+
+function objectPrint(o) {
+  // Not kept for a picture: its name changes when it is first saved.
+  if (o.type === 'image') return hash(stable({ ...o, id: undefined, image: pictureName(o.image) }));
+  if (!objectPrints.has(o)) objectPrints.set(o, hash(stable({ ...o, id: undefined })));
+  return objectPrints.get(o);
+}
+
+// Of what a send of the page shows: no IDs and no names.
+function fingerprint(p) {
+  const base = baseLayer(p);
+  return hash(JSON.stringify([p.width, p.height, p.note || '', base ? pictureName(base.image) : null,
+    p.layers.filter((l) => l.visible && (l.image || l.objects.length))
+      .map((l) => [l.opacity, pictureName(l.image), l.objects.map(objectPrint)])]));
+}
+
+const unchangedSinceSent = (p) => Boolean(p.sent) && p.sent.print === fingerprint(p);
+
+// Whether Send ticked includes the page. A tick set by hand wins.
+function isTicked(p) {
+  if (typeof p.tick === 'boolean') return p.tick;
+  return Boolean(isMarked(p) || (p.note || '').trim()) && !unchangedSinceSent(p);
+}
+
+let renderQueued = false;
+
+function requestRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(render);
+}
+
+function render() {
+  renderQueued = false;
+  const dpr = window.devicePixelRatio || 1;
+  const box = view.getBoundingClientRect();
+  const width = Math.round(box.width * dpr);
+  const height = Math.round(box.height * dpr);
+  if (view.width !== width || view.height !== height) {
+    view.width = width;
+    view.height = height;
+    if (ui.fitted) fit();
+    placeEditor();
+  }
+  vctx.setTransform(1, 0, 0, 1, 0, 0);
+  vctx.clearRect(0, 0, view.width, view.height);
+  const p = page();
+  $('empty').hidden = Boolean(p);
+  refreshStatus();
+  if (!p) return;
+  // Device pixels for each CSS pixel, as the bitmap was rounded, so the pointer lines up.
+  const sx = view.width / box.width;
+  const sy = view.height / box.height;
+  vctx.setTransform(sx * ui.zoom, 0, 0, sy * ui.zoom, sx * ui.panX, sy * ui.panY);
+  vctx.save();
+  vctx.beginPath();
+  vctx.rect(0, 0, p.width, p.height);
+  vctx.clip();
+  const live = drag && drag.live ? drag.live : null;
+  drawPage(vctx, p, live, textEdit ? textEdit.id : null);
+  vctx.restore();
+
+  const line = px(1) / ui.zoom; // one interface pixel, in page pixels
+  const found = selected();
+  if (found && !textEdit) {
+    const b = bounds(found.object);
+    vctx.lineWidth = line;
+    vctx.strokeStyle = '#6ea8fe';
+    const pointing = found.object.type === 'pin' && tipOf(found.object);
+    if (!pointing && !['arrow', 'line'].includes(found.object.type)) vctx.strokeRect(b.x, b.y, b.w, b.h);
+    vctx.fillStyle = '#fff';
+    for (const h of handles(found.object)) {
+      vctx.fillRect(h.x - 4 * line, h.y - 4 * line, 8 * line, 8 * line);
+      vctx.strokeRect(h.x - 4 * line, h.y - 4 * line, 8 * line, 8 * line);
+    }
+  }
+  if (ui.area) {
+    const a = ui.area;
+    vctx.lineWidth = line;
+    vctx.strokeStyle = '#000';
+    vctx.strokeRect(a.x, a.y, a.w, a.h);
+    vctx.strokeStyle = '#fff';
+    vctx.setLineDash([5 * line, 5 * line]);
+    vctx.strokeRect(a.x, a.y, a.w, a.h);
+    vctx.setLineDash([]);
+  }
+  if (ui.hover && !ui.space && ['pen', 'highlight', 'erase'].includes(ui.tool)) {
+    vctx.lineWidth = line;
+    vctx.strokeStyle = '#888';
+    vctx.beginPath();
+    vctx.arc(ui.hover.x, ui.hover.y, toolSize(ui.tool) * pageScale(p) / 2, 0, Math.PI * 2);
+    vctx.stroke();
+  }
+}
+
+// ---------------------------------------------------------------- view
+
+function fit() {
+  const p = page();
+  if (!p) return;
+  const w = stage.clientWidth;
+  const h = stage.clientHeight;
+  ui.zoom = clamp(Math.min((w - px(32)) / p.width, (h - px(32)) / p.height), 0.05, 8);
+  ui.panX = (w - p.width * ui.zoom) / 2;
+  ui.panY = (h - p.height * ui.zoom) / 2;
+  ui.fitted = true;
+}
+
+function zoomTo(zoom, cx = stage.clientWidth / 2, cy = stage.clientHeight / 2) {
+  const next = clamp(zoom, ZOOM_MIN, ZOOM_MAX);
+  ui.panX = cx - (cx - ui.panX) * (next / ui.zoom);
+  ui.panY = cy - (cy - ui.panY) * (next / ui.zoom);
+  ui.zoom = next;
+  ui.fitted = false;
+  placeEditor();
+  requestRender();
+}
+
+const ZOOM_MIN = 0.05;
+const ZOOM_MAX = 16;
+
+function refreshStatus() {
+  const p = page();
+  const found = selected();
+  const box = ui.area || (found && bounds(found.object));
+  $('status-pointer').textContent = p && ui.pointer ? `${Math.floor(ui.pointer.x)}, ${Math.floor(ui.pointer.y)}` : '';
+  $('status-selection').textContent = box ? `Selection ${Math.round(box.w)} x ${Math.round(box.h)}` : '';
+  $('status-page').textContent = p ? `Page ${p.width} x ${p.height}` : '';
+  // The slider is logarithmic.
+  $('zoom').value = Math.round(100 * Math.log(ui.zoom / ZOOM_MIN) / Math.log(ZOOM_MAX / ZOOM_MIN));
+  $('zoom-value').textContent = `${Math.round(ui.zoom * 100)}%`;
+}
+
+$('zoom').addEventListener('input', () => zoomTo(ZOOM_MIN * (ZOOM_MAX / ZOOM_MIN) ** (Number($('zoom').value) / 100)));
+
+function toPage(event) {
+  const rect = view.getBoundingClientRect();
+  return { x: (event.clientX - rect.left - ui.panX) / ui.zoom, y: (event.clientY - rect.top - ui.panY) / ui.zoom };
+}
+
+// ---------------------------------------------------------------- history
+
+const undoStack = [];
+const redoStack = [];
+let coalesce = { key: null, time: 0 };
+
+const copyPages = (pages) => pages.map((p) => ({ ...p, layers: p.layers.map((l) => ({ ...l, objects: l.objects.slice() })) }));
+const snapshot = () => ({ pages: copyPages(doc.pages), pageId: ui.pageId, layerId: ui.layerId });
+
+function pushHistory(state) {
+  undoStack.push(state);
+  if (undoStack.length > HISTORY_LIMIT) undoStack.shift();
+  redoStack.length = 0;
+  coalesce.key = null;
+}
+
+// A page's note, tick and sent mark are not part of undo: a restored page keeps the ones it
+// has now.
+function keepReview(restored, current) {
+  for (const p of restored) {
+    const now = current.find((x) => x.id === p.id);
+    if (!now) continue;
+    for (const key of ['note', 'tick', 'sent']) {
+      if (now[key] === undefined) delete p[key];
+      else p[key] = now[key];
+    }
+  }
+}
+
+// Every document change goes through here, or through pushHistory for drags. Changes with
+// the same key in quick succession (a slider, the color picker) are one undo step.
+function change(fn, key) {
+  const now = Date.now();
+  if (!key || coalesce.key !== key || now - coalesce.time > 1000) pushHistory(snapshot());
+  coalesce = { key: key || null, time: now };
+  fn();
+  changed();
+}
+
+function changed() {
+  markDirty();
+  refresh();
+}
+
+function step(from, to) {
+  finishText();
+  if (drag || !from.length) return;
+  const back = snapshot();
+  const state = from.pop();
+  // Stepping back again shows the page that changes, unless this step adds or removes a page.
+  if (state.pages.length === doc.pages.length && state.pageId !== ui.pageId) {
+    back.pageId = state.pageId;
+    back.layerId = state.layerId;
+  }
+  to.push(back);
+  keepReview(state.pages, doc.pages);
+  doc.pages = state.pages;
+  const shown = page();
+  const size = shown && `${shown.width} ${shown.height}`;
+  const left = ui.pageId;
+  saveView();
+  ui.pageId = state.pageId;
+  ui.layerId = state.layerId;
+  coalesce.key = null;
+  fixCurrent();
+  const now = page();
+  if (ui.pageId !== left) {
+    // The area and selection belong to the page left behind.
+    ui.area = null;
+    ui.selection = null;
+    restoreView(state.layerId);
+  } else if (size !== (now && `${now.width} ${now.height}`)) {
+    ui.area = null;
+    fit();
+  }
+  changed();
+}
+
+const undo = () => step(undoStack, redoStack);
+const redo = () => step(redoStack, undoStack);
+
+// Keeps the current page and layer pointing at something that exists.
+function fixCurrent() {
+  if (!page()) ui.pageId = doc.pages.length ? doc.pages[0].id : null;
+  const p = page();
+  if (p && !layer()) ui.layerId = p.layers.length ? p.layers[p.layers.length - 1].id : null;
+}
+
+// ---------------------------------------------------------------- objects: find, measure, edit
+
+function selected() {
+  const p = page();
+  if (!p || !ui.selection) return null;
+  const l = p.layers.find((x) => x.id === ui.selection.layerId);
+  const object = l && l.visible && !l.locked && l.objects.find((o) => o.id === ui.selection.id);
+  return object ? { layer: l, object } : null;
+}
+
+const pinBox = (o) => ({ x: o.x - o.size / 2, y: o.y - o.size / 2, w: o.size, h: o.size }); // the number alone
+
+function bounds(o) {
+  if (o.rect) return { x: o.rect[0], y: o.rect[1], w: o.rect[2], h: o.rect[3] };
+  if (o.points) {
+    const xs = o.points.map((p) => p[0]);
+    const ys = o.points.map((p) => p[1]);
+    const pad = o.size;
+    const x = xs.reduce((a, b) => Math.min(a, b)) - pad;
+    const y = ys.reduce((a, b) => Math.min(a, b)) - pad;
+    return { x, y, w: xs.reduce((a, b) => Math.max(a, b)) + pad - x, h: ys.reduce((a, b) => Math.max(a, b)) + pad - y };
+  }
+  if (o.type === 'text') return { x: o.x, y: o.y, ...textSize(o) };
+  if (o.type === 'pin') {
+    const box = pinBox(o);
+    const tip = tipOf(o);
+    if (!tip) return box;
+    const pad = o.size / 4;
+    const x = Math.min(box.x, tip.x - pad);
+    const y = Math.min(box.y, tip.y - pad);
+    return { x, y, w: Math.max(box.x + box.w, tip.x + pad) - x, h: Math.max(box.y + box.h, tip.y + pad) - y };
+  }
+  if (o.type === 'image') return { x: o.x, y: o.y, w: o.width, h: o.height };
+  return { x: Math.min(o.x1, o.x2), y: Math.min(o.y1, o.y2), w: Math.abs(o.x2 - o.x1), h: Math.abs(o.y2 - o.y1) };
+}
+
+const inside = (b, p, pad = 0) => p.x >= b.x - pad && p.x <= b.x + b.w + pad && p.y >= b.y - pad && p.y <= b.y + b.h + pad;
+
+function segmentDistance(p, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const t = clamp(((p.x - ax) * dx + (p.y - ay) * dy) / (dx * dx + dy * dy || 1), 0, 1);
+  return Math.hypot(p.x - ax - t * dx, p.y - ay - t * dy);
+}
+
+function hits(o, p) {
+  const reach = px(6) / ui.zoom + (o.size || 0) / 2;
+  if (o.type === 'pen') {
+    return o.points.some((a, i) => {
+      const b = o.points[i + 1] || a;
+      return segmentDistance(p, a[0], a[1], b[0], b[1]) <= reach + o.size / 4;
+    });
+  }
+  if (o.type === 'highlight') {
+    return o.points.some((a, i) => {
+      const b = o.points[i + 1] || a;
+      return segmentDistance(p, a[0], a[1], b[0], b[1]) <= reach;
+    });
+  }
+  if (o.type === 'pin') {
+    const tip = tipOf(o);
+    return inside(pinBox(o), p) || Boolean(tip && segmentDistance(p, o.x, o.y, tip.x, tip.y) <= px(6) / ui.zoom + o.size / 4);
+  }
+  if (o.type === 'arrow') return segmentDistance(p, o.x1, o.y1, o.x2, o.y2) <= reach + o.size;
+  if (o.type === 'line') return segmentDistance(p, o.x1, o.y1, o.x2, o.y2) <= reach;
+  if (o.fill && o.type === 'box') return inside(bounds(o), p, reach);
+  if (o.fill && o.type === 'ellipse') {
+    const b = bounds(o);
+    return Math.hypot((p.x - b.x - b.w / 2) / (b.w / 2 + reach), (p.y - b.y - b.h / 2) / (b.h / 2 + reach)) <= 1;
+  }
+  if (o.type === 'image') return inside(bounds(o), p) && opaqueAt(o, p);
+  if (o.type === 'box') {
+    const b = bounds(o);
+    return inside(b, p, reach) && !(p.x > b.x + reach && p.x < b.x + b.w - reach && p.y > b.y + reach && p.y < b.y + b.h - reach);
+  }
+  if (o.type === 'ellipse') {
+    const b = bounds(o);
+    const rx = b.w / 2 || 1;
+    const ry = b.h / 2 || 1;
+    const d = Math.hypot((p.x - b.x - rx) / rx, (p.y - b.y - ry) / ry);
+    return Math.abs(d - 1) * Math.min(rx, ry) <= reach;
+  }
+  return o.type !== 'erase' && inside(bounds(o), p);
+}
+
+// A filled area is mostly see-through, so only its painted pixels can be clicked.
+function opaqueAt(o, point) {
+  const entry = images.get(o.image);
+  if (!entry || !entry.loaded) return true;
+  const ctx = makeCanvas(1, 1).getContext('2d');
+  ctx.translate(-point.x, -point.y);
+  ctx.drawImage(entry.img, o.x, o.y, o.width, o.height);
+  return ctx.getImageData(0, 0, 1, 1).data[3] > 0;
+}
+
+// Whether anything of the layer is still painted near the point, so erased parts are not picked up.
+function paintedNear(p, l, point) {
+  const r = Math.ceil(px(6) / ui.zoom);
+  const data = composeLayer(p, l).getContext('2d').getImageData(Math.round(point.x) - r, Math.round(point.y) - r, r * 2 + 1, r * 2 + 1).data;
+  for (let i = 3; i < data.length; i += 4) if (data[i]) return true;
+  return false;
+}
+
+function objectAt(point, type) {
+  const p = page();
+  for (let i = p.layers.length - 1; i >= 0; i -= 1) {
+    const l = p.layers[i];
+    if (!l.visible || l.locked) continue;
+    const erased = l.objects.some((o) => o.type === 'erase');
+    for (let j = l.objects.length - 1; j >= 0; j -= 1) {
+      const o = l.objects[j];
+      if ((!type || o.type === type) && hits(o, point) && (!erased || paintedNear(p, l, point))) return { layer: l, object: o };
+    }
+  }
+  return null;
+}
+
+function moved(o, dx, dy) {
+  if (o.rect) return { ...o, rect: [o.rect[0] + dx, o.rect[1] + dy, o.rect[2], o.rect[3]] };
+  if (o.points) return { ...o, points: o.points.map((p) => [round(p[0] + dx), round(p[1] + dy), p[2]]) };
+  if ('x1' in o) return { ...o, x1: round(o.x1 + dx), y1: round(o.y1 + dy), x2: round(o.x2 + dx), y2: round(o.y2 + dy) };
+  const next = { ...o, x: round(o.x + dx), y: round(o.y + dy) };
+  if (o.x2 !== undefined) Object.assign(next, { x2: round(o.x2 + dx), y2: round(o.y2 + dy) }); // a pin's tip
+  return next;
+}
+
+function handles(o) {
+  if (o.type === 'arrow' || o.type === 'line') return [{ name: '1', x: o.x1, y: o.y1 }, { name: '2', x: o.x2, y: o.y2 }];
+  if (o.type === 'pin') {
+    // Outside the middle of the number, which stays free for moving the whole pin.
+    const away = Math.max(o.size / 2, px(14) / ui.zoom);
+    const tip = tipOf(o);
+    if (!tip) return [{ name: 'tip', x: o.x + away, y: o.y + away }]; // pulled out into an arrow
+    const angle = Math.atan2(tip.y - o.y, tip.x - o.x);
+    return [{ name: 'tip', ...tip }, { name: 'number', x: o.x - Math.cos(angle) * away, y: o.y - Math.sin(angle) * away }];
+  }
+  if (!['box', 'ellipse', 'text', 'image'].includes(o.type)) return [];
+  const b = bounds(o);
+  return [
+    { name: 'nw', x: b.x, y: b.y }, { name: 'ne', x: b.x + b.w, y: b.y },
+    { name: 'sw', x: b.x, y: b.y + b.h }, { name: 'se', x: b.x + b.w, y: b.y + b.h },
+  ];
+}
+
+function snapped(from, to, type) {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  if (type === 'arrow' || type === 'line') {
+    const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+    const length = Math.hypot(dx, dy);
+    return { x: from.x + Math.cos(angle) * length, y: from.y + Math.sin(angle) * length };
+  }
+  const side = Math.max(Math.abs(dx), Math.abs(dy));
+  return { x: from.x + side * (Math.sign(dx) || 1), y: from.y + side * (Math.sign(dy) || 1) };
+}
+
+function resized(o, handle, point, shift) {
+  if (o.type === 'pin') {
+    const other = handle === 'number' ? { x: o.x2, y: o.y2 } : o;
+    const to = shift ? snapped(other, point, 'arrow') : point;
+    return handle === 'number' ? { ...o, x: round(to.x), y: round(to.y) } : { ...o, x2: round(to.x), y2: round(to.y) };
+  }
+  if (o.type === 'arrow' || o.type === 'line') {
+    const other = handle === '1' ? { x: o.x2, y: o.y2 } : { x: o.x1, y: o.y1 };
+    const to = shift ? snapped(other, point, o.type) : point;
+    return handle === '1' ? { ...o, x1: round(to.x), y1: round(to.y) } : { ...o, x2: round(to.x), y2: round(to.y) };
+  }
+  const b = bounds(o);
+  const anchor = { x: handle.includes('w') ? b.x + b.w : b.x, y: handle.includes('n') ? b.y + b.h : b.y };
+  if (o.type === 'box' || o.type === 'ellipse') {
+    const to = shift ? snapped(anchor, point, o.type) : point;
+    return { ...o, x1: round(anchor.x), y1: round(anchor.y), x2: round(to.x), y2: round(to.y) };
+  }
+  // Text and pictures keep their proportions. The pointer is measured along the diagonal, so
+  // that a thin one, such as what is left of an erased line, does not leap in size.
+  const across = handle.includes('w') ? -b.w : b.w;
+  const down = handle.includes('n') ? -b.h : b.h;
+  const scale = Math.max(0, (point.x - anchor.x) * across + (point.y - anchor.y) * down) / (b.w * b.w + b.h * b.h || 1);
+  const next = o.type === 'text'
+    ? { ...o, size: round(clamp(o.size * scale, 8, 1600)) }
+    : { ...o, width: round(Math.max(8, o.width * scale)), height: round(Math.max(8, o.height * scale)) };
+  const size = o.type === 'text' ? textSize(next) : { w: next.width, h: next.height };
+  next.x = round(handle.includes('w') ? anchor.x - size.w : anchor.x);
+  next.y = round(handle.includes('n') ? anchor.y - size.h : anchor.y);
+  return next;
+}
+
+function replaceObject(l, object) {
+  l.objects = l.objects.map((o) => (o.id === object.id ? object : o));
+}
+
+// A moved object goes above any later eraser stroke it now sits under, so it is not cut by it.
+function liftAboveErasers(l, id) {
+  const index = l.objects.findIndex((o) => o.id === id);
+  const object = l.objects[index];
+  if (!object) return;
+  const a = bounds(object);
+  const cut = l.objects.slice(index + 1).some((o) => {
+    if (o.type !== 'erase') return false;
+    const b = bounds(o);
+    return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+  });
+  if (cut) l.objects = [...l.objects.filter((o) => o.id !== id), object];
+}
+
+// Eraser strokes stay where they are, so an object they have cut is turned into a picture of
+// what is left before it moves. Returns the object itself when nothing of it was erased.
+function baked(l, object) {
+  const erasers = l.objects.slice(l.objects.findIndex((o) => o.id === object.id) + 1).filter((o) => o.type === 'erase');
+  if (!erasers.length || (object.type === 'image' && !images.get(object.image).loaded)) return object;
+  const b = bounds(object);
+  const pad = object.type === 'image' ? 0 : Math.max(16, object.size * 4); // room for arrow heads and glyphs
+  const x = Math.floor(b.x - pad);
+  const y = Math.floor(b.y - pad);
+  const canvas = makeCanvas(Math.ceil(b.x + b.w + pad) - x, Math.ceil(b.y + b.h + pad) - y);
+  const ctx = canvas.getContext('2d');
+  ctx.translate(-x, -y);
+  const pixels = () => ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  drawObject(ctx, object);
+  const whole = pixels();
+  for (const eraser of erasers) drawObject(ctx, eraser);
+  const left = pixels();
+  let cut = false;
+  let x1 = canvas.width;
+  let y1 = canvas.height;
+  let x2 = 0;
+  let y2 = 0;
+  for (let i = 3; i < left.length; i += 4) {
+    if (left[i] !== whole[i]) cut = true;
+    if (!left[i]) continue;
+    const px = ((i - 3) / 4) % canvas.width;
+    const py = Math.floor((i - 3) / 4 / canvas.width);
+    x1 = Math.min(x1, px);
+    y1 = Math.min(y1, py);
+    x2 = Math.max(x2, px + 1);
+    y2 = Math.max(y2, py + 1);
+  }
+  if (!cut) return object;
+  const rect = x2 ? { x: x1, y: y1, w: x2 - x1, h: y2 - y1 } : { x: 0, y: 0, w: 1, h: 1 };
+  return { ...imageObject(canvasImage(cropCanvas(canvas, rect)), x + rect.x, y + rect.y, rect.w, rect.h), id: object.id };
+}
+
+function deleteSelection() {
+  const found = selected();
+  if (!found) return;
+  change(() => { found.layer.objects = found.layer.objects.filter((o) => o.id !== found.object.id); });
+  ui.selection = null;
+  refresh();
+}
+
+function nudge(dx, dy) {
+  const found = selected();
+  if (!found) return;
+  change(() => {
+    replaceObject(found.layer, moved(baked(found.layer, found.object), dx, dy));
+    liftAboveErasers(found.layer, found.object.id);
+  }, 'nudge' + found.object.id);
+}
+
+function drawableLayer() {
+  const l = layer();
+  if (!l) return null;
+  if (l.locked || !l.visible) {
+    toast(l.locked ? `"${l.name}" is locked. Pick another layer or unlock it.` : `"${l.name}" is hidden. Show it to draw on it.`);
+    return null;
+  }
+  return l;
+}
+
+// ---------------------------------------------------------------- selected area
+
+const areaErase = (a) => ({ id: newId('o'), type: 'erase', size: 0, points: [], rect: [a.x, a.y, a.w, a.h] });
+const imageObject = (key, x, y, width, height) => ({ id: newId('o'), type: 'image', image: key, x, y, width, height });
+
+function isBlank(canvas) {
+  const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+  for (let i = 3; i < data.length; i += 4) if (data[i]) return false;
+  return true;
+}
+
+// Ctrl+C and Ctrl+X: the area of the active layer, or the flattened picture when that layer is
+// locked, hidden or empty there.
+function copyArea() {
+  const p = page();
+  const a = ui.area;
+  const l = layer();
+  let canvas = l && l.visible && !l.locked ? cropCanvas(composeLayer(p, l), a) : null;
+  if (!canvas || isBlank(canvas)) canvas = flatten(p, a);
+  ui.clip = { ...a, canvas };
+  copyCanvas(canvas, 'area');
+}
+
+function clearArea() {
+  const l = drawableLayer();
+  if (!l || !ui.area) return false;
+  change(() => l.objects.push(areaErase(ui.area)));
+  return true;
+}
+
+function cutArea() {
+  if (!ui.area || !drawableLayer()) return;
+  copyArea();
+  clearArea();
+}
+
+function selectAll() {
+  const p = page();
+  if (!p) return;
+  setTool('area');
+  ui.area = { x: 0, y: 0, w: p.width, h: p.height };
+  refresh();
+}
+
+// ---------------------------------------------------------------- paint bucket
+
+// Fills the area of similar color around the point, judged on the visible page, and adds it
+// to the active layer as a picture.
+function bucketFill(point, color) {
+  const p = page();
+  const x = Math.floor(point.x);
+  const y = Math.floor(point.y);
+  if (x < 0 || y < 0 || x >= p.width || y >= p.height) return;
+  const l = drawableLayer();
+  if (!l) return;
+  const { width, height } = p;
+  const data = flatten(p).getContext('2d').getImageData(0, 0, width, height).data;
+  const start = (y * width + x) * 4;
+  const wanted = [data[start], data[start + 1], data[start + 2]];
+  const mask = new Uint8Array(width * height);
+  const stack = [y * width + x];
+  let left = x;
+  let right = x;
+  let top = y;
+  let bottom = y;
+  const matches = (i) => Math.abs(data[i * 4] - wanted[0]) <= ui.tolerance
+    && Math.abs(data[i * 4 + 1] - wanted[1]) <= ui.tolerance && Math.abs(data[i * 4 + 2] - wanted[2]) <= ui.tolerance;
+  while (stack.length) {
+    const i = stack.pop();
+    if (mask[i] || !matches(i)) continue;
+    mask[i] = 1;
+    const px = i % width;
+    const py = (i - px) / width;
+    left = Math.min(left, px);
+    right = Math.max(right, px);
+    top = Math.min(top, py);
+    bottom = Math.max(bottom, py);
+    if (px > 0) stack.push(i - 1);
+    if (px < width - 1) stack.push(i + 1);
+    if (py > 0) stack.push(i - width);
+    if (py < height - 1) stack.push(i + width);
+  }
+  const w = right - left + 1;
+  const h = bottom - top + 1;
+  const canvas = makeCanvas(w, h);
+  const ctx = canvas.getContext('2d');
+  const pixels = ctx.createImageData(w, h);
+  const rgb = hexToRgb(color);
+  for (let row = 0; row < h; row += 1) {
+    for (let column = 0; column < w; column += 1) {
+      if (mask[(row + top) * width + column + left]) pixels.data.set([...rgb, 255], (row * w + column) * 4);
+    }
+  }
+  ctx.putImageData(pixels, 0, 0);
+  const key = canvasImage(canvas);
+  change(() => l.objects.push(imageObject(key, left, top, w, h)));
+  remember(color);
+}
+
+// ---------------------------------------------------------------- whole-page changes
+
+function resizePage(p, width, height) {
+  change(() => {
+    p.width = width;
+    p.height = height;
+  });
+  ui.area = null;
+  fit();
+  refresh();
+}
+
+// Text and shapes stay editable: they move, and only the layer's base picture is cut.
+function cropPage(p, a) {
+  change(() => {
+    for (const l of p.layers) {
+      const base = l.image && images.get(l.image);
+      if (base && base.loaded) {
+        l.image = canvasImage(cropCanvas(base.img, a));
+      }
+      l.objects = l.objects.map((o) => moved(o, -a.x, -a.y));
+    }
+    p.width = a.w;
+    p.height = a.h;
+  });
+  ui.area = null;
+  ui.selection = null;
+  fit();
+  refresh();
+}
+
+// Rotating and flipping bake each layer into one picture. Pins that no eraser has touched stay
+// pins above it, so their numbers stay upright and are still listed.
+function transformPage(p, kind) {
+  const width = kind === 'rotate' ? p.height : p.width;
+  const height = kind === 'rotate' ? p.width : p.height;
+  const turn = (x, y) => (kind === 'rotate' ? [width - y, x] : kind === 'flip-h' ? [width - x, y] : [x, height - y]).map(round);
+  const turnPin = (o) => {
+    const [x, y] = turn(o.x, o.y);
+    if (o.x2 === undefined) return { ...o, x, y };
+    const [x2, y2] = turn(o.x2, o.y2);
+    return { ...o, x, y, x2, y2 };
+  };
+  const results = p.layers.map((l) => {
+    if (!l.image && !l.objects.length) return null;
+    const pins = l.objects.filter((o) => o.type === 'pin' && baked(l, o) === o);
+    const rest = l.objects.filter((o) => !pins.includes(o));
+    const result = { image: null, objects: pins.map(turnPin) };
+    if (!l.image && rest.every((o) => o.type === 'erase')) return result;
+    const canvas = makeCanvas(width, height);
+    const ctx = canvas.getContext('2d');
+    if (kind === 'rotate') {
+      ctx.translate(width, 0);
+      ctx.rotate(Math.PI / 2);
+    } else {
+      ctx.translate(kind === 'flip-h' ? width : 0, kind === 'flip-v' ? height : 0);
+      ctx.scale(kind === 'flip-h' ? -1 : 1, kind === 'flip-v' ? -1 : 1);
+    }
+    ctx.drawImage(composeLayer(p, { ...l, objects: rest }), 0, 0);
+    return { ...result, image: canvasImage(canvas) };
+  });
+  change(() => {
+    p.layers.forEach((l, i) => {
+      if (!results[i]) return;
+      l.image = results[i].image;
+      l.objects = results[i].objects;
+    });
+    p.width = width;
+    p.height = height;
+  });
+  ui.area = null;
+  ui.selection = null;
+  fit();
+  refresh();
+}
+
+async function pageMenu() {
+  finishText();
+  const p = page();
+  if (!p) return;
+  const choices = [['Rotate 90\u00b0', 'rotate'], ['Flip horizontally', 'flip-h'], ['Flip vertically', 'flip-v'], ['Resize canvas', 'resize']];
+  if (ui.area) choices.push(['Crop to selection', 'crop']);
+  const choice = await question(ui.area ? 'Change this page' : 'Change this page. To crop, select an area (M) first.', choices);
+  if (!choice || page() !== p) return;
+  const area = ui.area;
+  if (choice !== 'resize') {
+    // These redraw the pictures, so all of them must be there first.
+    try {
+      await picturesReady([p]);
+    } catch {
+      return; // addImage has already said so.
+    }
+    if (page() !== p) return;
+  }
+  if (choice === 'crop') cropPage(p, area);
+  else if (choice === 'resize') {
+    const text = await question('Canvas size in pixels, width x height. The picture stays at the top left.', [['Resize', true]], `${p.width} x ${p.height}`);
+    if (text === null || page() !== p) return;
+    const match = /^\s*(\d+)\s*[x, ]\s*(\d+)\s*$/i.exec(text);
+    const width = match ? Number(match[1]) : 0;
+    const height = match ? Number(match[2]) : 0;
+    if (width < 1 || height < 1 || width > 8192 || height > 8192) toast('Give two numbers from 1 to 8192, such as 1280 x 720.');
+    else resizePage(p, width, height);
+  } else transformPage(p, choice);
+}
+
+$('btn-page-menu').addEventListener('click', pageMenu);
+
+// ---------------------------------------------------------------- text editing
+
+let textEdit = null; // {pageId, layerId, id, object, isNew}
+
+function startText(l, object, isNew) {
+  textEdit = { pageId: ui.pageId, layerId: l.id, id: object.id, object, isNew };
+  editor.value = object.text;
+  editor.hidden = false;
+  placeEditor();
+  requestRender();
+  editor.focus({ preventScroll: true });
+}
+
+function placeEditor() {
+  if (!textEdit) return;
+  const o = textEdit.object;
+  const size = textSize({ ...o, text: editor.value });
+  editor.style.left = `${ui.panX + o.x * ui.zoom}px`;
+  editor.style.top = `${ui.panY + o.y * ui.zoom}px`;
+  editor.style.font = textFont(o.size);
+  editor.style.lineHeight = String(LINE);
+  editor.style.color = o.color;
+  editor.style.width = `${size.w + o.size * 2}px`;
+  editor.style.height = `${size.h}px`;
+  editor.style.transform = `scale(${ui.zoom})`;
+}
+
+function finishText() {
+  if (!textEdit) return;
+  const edit = textEdit;
+  textEdit = null;
+  const text = editor.value.replace(/\s+$/, '');
+  editor.hidden = true;
+  editor.blur();
+  const p = doc.pages.find((x) => x.id === edit.pageId);
+  const l = p && p.layers.find((x) => x.id === edit.layerId);
+  if (l && (edit.isNew ? text.trim() : text !== edit.object.text)) {
+    change(() => {
+      if (edit.isNew) l.objects.push({ ...edit.object, text });
+      else if (text.trim()) replaceObject(l, { ...edit.object, text });
+      else l.objects = l.objects.filter((o) => o.id !== edit.id);
+    });
+    if (text.trim()) remember(edit.object.color);
+  }
+  if (ui.tool === 'select' && text.trim()) ui.selection = { layerId: edit.layerId, id: edit.id };
+  refresh();
+}
+
+editor.addEventListener('input', placeEditor);
+// Focusing or typing in the text box must not scroll the stage away from the canvas.
+stage.addEventListener('scroll', () => { stage.scrollLeft = 0; stage.scrollTop = 0; });
+editor.addEventListener('blur', finishText);
+editor.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    finishText();
+  }
+});
+
+// ---------------------------------------------------------------- pointer input
+
+let drag = null;
+
+function pressureOf(event) {
+  return event.pointerType === 'pen' ? round(event.pressure * 100) / 100 : 0.5;
+}
+
+view.addEventListener('pointerdown', (event) => {
+  if (drag) return;
+  closePicker();
+  const wasEditing = Boolean(textEdit);
+  event.preventDefault();
+  if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+  finishText();
+  const p = page();
+  if (!p || event.button < 0 || event.button > 2) return;
+  const right = event.button === 2;
+  const color = right ? ui.color2 : ui.color;
+  const point = toPage(event);
+  const id = event.pointerId;
+
+  if (event.button === 1 || ui.space || ui.tool === 'pan') {
+    drag = { id, kind: 'pan', x: event.clientX, y: event.clientY };
+  } else if (wasEditing) {
+    return;
+  } else if (ui.tool === 'pick') {
+    pickColor(point, right ? 2 : 1);
+    return;
+  } else if (ui.tool === 'fill') {
+    bucketFill(point, color);
+    return;
+  } else if (right && (ui.tool === 'area' || ui.tool === 'select')) {
+    return;
+  } else if (ui.tool === 'area') {
+    if (ui.area && inside(ui.area, point)) {
+      const l = drawableLayer();
+      if (!l) return;
+      const canvas = cropCanvas(composeLayer(p, l), ui.area);
+      drag = { id, kind: 'lift', from: point, area: ui.area, canvas, dx: 0, dy: 0, live: { layerId: l.id, objects: [] } };
+    } else {
+      ui.area = null;
+      drag = { id, kind: 'area', from: point };
+    }
+  } else if (ui.tool === 'select') {
+    const found = selected();
+    const handle = found && handles(found.object).find((h) => Math.hypot(h.x - point.x, h.y - point.y) <= px(9) / ui.zoom);
+    const target = handle ? found : (found && found.object.type !== 'erase' && inside(bounds(found.object), point) && !objectAt(point)) ? found : objectAt(point);
+    if (!target) {
+      ui.selection = null;
+      refresh();
+      return;
+    }
+    ui.selection = { layerId: target.layer.id, id: target.object.id };
+    ui.layerId = target.layer.id;
+    drag = { id, kind: handle ? 'resize' : 'move', handle: handle && handle.name, from: point, layer: target.layer, object: target.object, before: snapshot(), changed: false };
+    if (handle && target.object.type === 'pin') {
+      // The end being dragged keeps its distance from the pointer; a new tip starts under it.
+      const end = handle.name === 'number' ? target.object : tipOf(target.object) || point;
+      drag.offset = { x: end.x - point.x, y: end.y - point.y };
+    }
+    refresh();
+  } else if (ui.tool === 'text') {
+    const existing = objectAt(point, 'text');
+    if (existing) {
+      ui.layerId = existing.layer.id;
+      startText(existing.layer, existing.object, false);
+      refresh();
+      return;
+    }
+    const l = drawableLayer();
+    const size = madeSize('text');
+    if (l) startText(l, { id: newId('o'), type: 'text', color, size, x: round(point.x), y: round(point.y - size * LINE / 2), text: '' }, true);
+    return;
+  } else {
+    const l = drawableLayer();
+    if (!l) return;
+    const base = { id: newId('o'), type: ui.tool, color, size: madeSize(ui.tool) };
+    if (ui.tool === 'box' || ui.tool === 'ellipse') Object.assign(base, shapeFill(ui.shapeStyle, right ? ui.color : ui.color2));
+    let object;
+    if (ui.tool === 'pin') {
+      const number = 1 + Math.max(0, ...p.layers.flatMap((x) => x.objects).filter((o) => o.type === 'pin').map((o) => o.number || 0));
+      object = { ...base, x: round(point.x), y: round(point.y), number };
+    } else if (['pen', 'highlight', 'erase'].includes(ui.tool)) {
+      if (ui.tool === 'erase') delete base.color;
+      object = { ...base, points: [[round(point.x), round(point.y), pressureOf(event)]] };
+    } else {
+      object = { ...base, x1: round(point.x), y1: round(point.y), x2: round(point.x), y2: round(point.y) };
+    }
+    drag = { id, kind: 'draw', from: point, smooth: point, last: null, live: { layerId: l.id, objects: [object] } };
+  }
+  view.setPointerCapture(id);
+  requestRender();
+});
+
+view.addEventListener('pointermove', (event) => {
+  ui.hover = toPage(event);
+  ui.pointer = ui.hover;
+  if (!drag || drag.id !== event.pointerId) {
+    if (['pen', 'highlight', 'erase'].includes(ui.tool)) requestRender();
+    else refreshStatus();
+    return;
+  }
+  const point = ui.hover;
+  if (drag.kind === 'pan') {
+    ui.panX += event.clientX - drag.x;
+    ui.panY += event.clientY - drag.y;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    ui.fitted = false;
+  } else if (drag.kind === 'area') {
+    const p = page();
+    const x1 = Math.round(clamp(Math.min(point.x, drag.from.x), 0, p.width));
+    const y1 = Math.round(clamp(Math.min(point.y, drag.from.y), 0, p.height));
+    const x2 = Math.round(clamp(Math.max(point.x, drag.from.x), 0, p.width));
+    const y2 = Math.round(clamp(Math.max(point.y, drag.from.y), 0, p.height));
+    ui.area = x2 > x1 && y2 > y1 ? { x: x1, y: y1, w: x2 - x1, h: y2 - y1 } : null;
+    refreshOptions();
+  } else if (drag.kind === 'lift') {
+    drag.dx = Math.round(point.x - drag.from.x);
+    drag.dy = Math.round(point.y - drag.from.y);
+    const a = drag.area;
+    ui.area = { ...a, x: a.x + drag.dx, y: a.y + drag.dy };
+    drag.live.objects = [areaErase(a), { type: 'image', canvas: drag.canvas, x: ui.area.x, y: ui.area.y }];
+  } else if (drag.kind === 'move' || drag.kind === 'resize') {
+    const dx = point.x - drag.from.x;
+    const dy = point.y - drag.from.y;
+    // A small slip while clicking is not a move.
+    if (!drag.changed && Math.hypot(dx, dy) * ui.zoom < px(2)) return;
+    if (!drag.changed) bakeForDrag(drag);
+    drag.changed = true;
+    const to = drag.offset ? { x: point.x + drag.offset.x, y: point.y + drag.offset.y } : point;
+    replaceObject(drag.layer, drag.kind === 'move' ? moved(drag.object, dx, dy) : resized(drag.object, drag.handle, to, event.shiftKey));
+  } else {
+    const object = drag.live.objects[0];
+    if (object.points) {
+      const events = event.getCoalescedEvents ? event.getCoalescedEvents() : [];
+      for (const e of events.length ? events : [event]) {
+        const raw = toPage(e);
+        drag.smooth = { x: drag.smooth.x + (raw.x - drag.smooth.x) * 0.65, y: drag.smooth.y + (raw.y - drag.smooth.y) * 0.65 };
+        drag.last = [round(raw.x), round(raw.y), pressureOf(e)];
+        object.points.push([round(drag.smooth.x), round(drag.smooth.y), pressureOf(e)]);
+      }
+    } else if (object.type === 'pin' && Math.hypot(point.x - drag.from.x, point.y - drag.from.y) * ui.zoom < px(8)) {
+      delete object.x2; // still a click
+      delete object.y2;
+    } else {
+      const from = object.type === 'pin' ? object : drag.from;
+      const to = event.shiftKey ? snapped(from, point, object.type === 'pin' ? 'arrow' : object.type) : point;
+      object.x2 = round(to.x);
+      object.y2 = round(to.y);
+    }
+  }
+  requestRender();
+});
+
+// Moving or resizing must not bring an erased part back. What is left of a cut object is a
+// picture with corners of its own: the drag goes on from the nearest one, without a jump.
+function bakeForDrag(d) {
+  const object = baked(d.layer, d.object);
+  if (object !== d.object && d.kind === 'resize') {
+    const from = (h) => Math.hypot(h.x - d.from.x, h.y - d.from.y);
+    const corner = handles(object).reduce((a, b) => (from(b) < from(a) ? b : a));
+    d.handle = corner.name;
+    d.offset = { x: corner.x - d.from.x, y: corner.y - d.from.y };
+  }
+  d.object = object;
+}
+
+function endDrag(event) {
+  if (!drag || (event && drag.id !== event.pointerId)) return;
+  const done = drag;
+  drag = null;
+  if (done.kind === 'lift' && (done.dx || done.dy)) {
+    const l = page().layers.find((x) => x.id === done.live.layerId);
+    const a = done.area;
+    const key = canvasImage(done.canvas);
+    if (l) change(() => l.objects.push(areaErase(a), imageObject(key, a.x + done.dx, a.y + done.dy, a.w, a.h)));
+  } else if (done.kind === 'draw') {
+    const object = done.live.objects[0];
+    const p = page();
+    const l = p && p.layers.find((x) => x.id === done.live.layerId);
+    const tiny = 'x1' in object && Math.hypot(object.x2 - object.x1, object.y2 - object.y1) < 3;
+    if (done.last) object.points.push(done.last); // Smoothing lags; end where the pointer was lifted.
+    if (l && !tiny) {
+      change(() => l.objects.push(settlePin(object)));
+      if (object.color) remember(object.color);
+    }
+  } else if ((done.kind === 'move' || done.kind === 'resize') && done.changed) {
+    if (done.kind === 'resize') replaceObject(done.layer, settlePin(done.layer.objects.find((o) => o.id === done.object.id)));
+    liftAboveErasers(done.layer, done.object.id);
+    pushHistory(done.before);
+    changed();
+  }
+  requestRender();
+}
+
+view.addEventListener('pointerup', endDrag);
+view.addEventListener('pointercancel', endDrag);
+view.addEventListener('lostpointercapture', endDrag);
+view.addEventListener('pointerleave', () => {
+  ui.hover = null;
+  ui.pointer = null;
+  requestRender();
+});
+view.addEventListener('contextmenu', (event) => event.preventDefault());
+
+view.addEventListener('dblclick', (event) => {
+  if (ui.tool !== 'select' || !page()) return;
+  const found = objectAt(toPage(event), 'text');
+  if (found) startText(found.layer, found.object, false);
+});
+
+stage.addEventListener('wheel', (event) => {
+  event.preventDefault();
+  const unit = event.deltaMode === 1 ? 16 : 1;
+  if (event.ctrlKey || event.metaKey) {
+    const rect = view.getBoundingClientRect();
+    zoomTo(ui.zoom * Math.exp(-clamp(event.deltaY * unit, -100, 100) * 0.002), event.clientX - rect.left, event.clientY - rect.top);
+    return;
+  }
+  const sideways = event.shiftKey && !event.deltaX;
+  ui.panX -= (sideways ? event.deltaY : event.deltaX) * unit;
+  ui.panY -= (sideways ? 0 : event.deltaY) * unit;
+  ui.fitted = false;
+  placeEditor();
+  requestRender();
+}, { passive: false });
+
+// ---------------------------------------------------------------- tools, color and size
+
+const toolSize = (tool) => ui.sizes[tool] || (SIZES[tool] || SIZES.pen)[2];
+// Sizes are chosen as for a 720p page and made larger on a taller one, to look the same.
+const pageScale = (p) => (p ? Math.max(1, p.height / 720) : 1);
+const madeSize = (tool) => round(toolSize(tool) * pageScale(page()));
+
+function setTool(tool) {
+  finishText();
+  endDrag();
+  if (tool !== ui.tool && ui.tool !== 'pick') ui.lastTool = ui.tool;
+  ui.tool = tool;
+  if (tool !== 'select') ui.selection = null;
+  view.style.cursor = { select: 'default', pan: 'grab', text: 'text' }[tool] || 'crosshair';
+  refresh();
+}
+
+function hexToRgb(hex) {
+  const match = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+  if (!match) return null;
+  const n = parseInt(match[1], 16);
+  return [n >> 16, (n >> 8) & 255, n & 255];
+}
+
+const rgbToHex = (rgb) => '#' + rgb.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('');
+
+function rgbToHsv([r, g, b]) {
+  const max = Math.max(r, g, b);
+  const d = max - Math.min(r, g, b);
+  let h = 0;
+  if (d) {
+    if (max === r) h = ((g - b) / d + 6) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+  }
+  return { h: h * 60, s: max ? d / max : 0, v: max / 255 };
+}
+
+function hsvToRgb({ h, s, v }) {
+  const f = (n) => {
+    const k = (n + h / 60) % 6;
+    return 255 * v * (1 - s * clamp(Math.min(k, 4 - k), 0, 1));
+  };
+  return [f(5), f(3), f(1)];
+}
+
+let hsv = rgbToHsv(hexToRgb(ui.color) || [229, 56, 59]);
+
+const slotColor = () => (ui.slot === 2 ? ui.color2 : ui.color);
+const shapeFill = (style, color) => ({ fill: style === 'outline' ? undefined : color, outline: style === 'filled' ? false : undefined });
+
+// Sets color 1 or 2, whichever is chosen, and recolors the selected object with it: color 1
+// its line or text, color 2 its fill.
+function setColor(hex, keepHsv) {
+  const value = hex.toLowerCase();
+  const field = ui.slot === 2 ? 'color2' : 'color';
+  ui[field] = value;
+  if (!keepHsv) hsv = rgbToHsv(hexToRgb(value));
+  store(field, value);
+  const found = selected();
+  const part = ui.slot === 2 ? 'fill' : 'color';
+  if (found && found.object[part] && found.object[part] !== value) {
+    change(() => replaceObject(found.layer, { ...found.object, [part]: value }), part + found.object.id);
+  }
+  if (textEdit && ui.slot === 1) {
+    textEdit.object = { ...textEdit.object, color: value };
+    placeEditor();
+  }
+  refreshOptions();
+}
+
+function chooseSlot(slot) {
+  ui.slot = slot;
+  hsv = rgbToHsv(hexToRgb(slotColor()) || [0, 0, 0]);
+}
+
+function swapColors() {
+  finishText();
+  [ui.color, ui.color2] = [ui.color2, ui.color];
+  store('color', ui.color);
+  store('color2', ui.color2);
+  chooseSlot(ui.slot);
+  refreshOptions();
+}
+
+function remember(color) {
+  ui.recent = [color, ...ui.recent.filter((c) => c !== color)].slice(0, 6);
+  store('recent', ui.recent);
+  refreshOptions();
+}
+
+function swatch(color) {
+  const button = document.createElement('button');
+  button.className = 'swatch';
+  button.style.background = color;
+  button.title = `Color ${color}`;
+  button.setAttribute('aria-label', `Color ${color}`);
+  button.addEventListener('click', () => setColor(color));
+  return button;
+}
+
+let shownRecent = '';
+
+function refreshOptions() {
+  const found = selected();
+  $('color-chip').style.background = found && found.object.color ? found.object.color : ui.color;
+  $('color2-chip').style.background = found && found.object.fill ? found.object.fill : ui.color2;
+  $('btn-color').setAttribute('aria-pressed', String(ui.slot === 1));
+  $('btn-color2').setAttribute('aria-pressed', String(ui.slot === 2));
+  const kind = found ? found.object.type : ui.tool;
+  $('shape-label').hidden = kind !== 'box' && kind !== 'ellipse';
+  const object = found && found.object;
+  $('shape-style').value = object && (kind === 'box' || kind === 'ellipse')
+    ? (!object.fill ? 'outline' : object.outline === false ? 'filled' : 'both') : ui.shapeStyle;
+  $('tolerance-label').hidden = ui.tool !== 'fill';
+  $('tolerance').value = ui.tolerance;
+  $('tolerance-value').textContent = String(ui.tolerance);
+  const recent = ui.recent.filter((c) => hexToRgb(c));
+  if (shownRecent !== recent.join()) {
+    shownRecent = recent.join();
+    $('recent').replaceChildren(...recent.map(swatch));
+  }
+
+  const sized = found ? found.object.type : ui.tool;
+  const range = SIZES[sized];
+  const size = $('size');
+  size.disabled = !range;
+  if (range) {
+    const value = found && found.object.size ? round(found.object.size / pageScale(page())) : toolSize(sized);
+    size.min = range[0];
+    size.max = Math.max(range[1], value);
+    size.value = value;
+    $('size-value').textContent = String(Math.round(value));
+  } else {
+    $('size-value').textContent = '';
+  }
+
+  $('sv').style.background = `linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, hsl(${hsv.h} 100% 50%))`;
+  Object.assign($('sv').firstElementChild.style, { left: `${hsv.s * 100}%`, top: `${(1 - hsv.v) * 100}%` });
+  $('hue').firstElementChild.style.left = `${hsv.h / 3.6}%`;
+  $('sv').setAttribute('aria-valuetext', slotColor());
+  $('hue').setAttribute('aria-valuenow', String(Math.round(hsv.h)));
+  if (document.activeElement !== $('hex')) $('hex').value = slotColor();
+  refreshStatus();
+}
+
+$('size').addEventListener('input', () => {
+  const value = Number($('size').value);
+  const found = selected();
+  const type = found ? found.object.type : ui.tool;
+  if (!SIZES[type]) return;
+  ui.sizes[type] = value;
+  store('sizes', ui.sizes);
+  if (found) change(() => replaceObject(found.layer, { ...found.object, size: round(value * pageScale(page())) }), 'size' + found.object.id);
+  refreshOptions();
+  requestRender();
+});
+
+function setHsv(next) {
+  hsv = next;
+  setColor(rgbToHex(hsvToRgb(hsv)), true);
+}
+
+function dragArea(element, apply) {
+  const move = (event) => {
+    const rect = element.getBoundingClientRect();
+    apply(clamp((event.clientX - rect.left) / rect.width, 0, 1), clamp((event.clientY - rect.top) / rect.height, 0, 1));
+  };
+  element.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    element.setPointerCapture(event.pointerId);
+    move(event);
+  });
+  element.addEventListener('pointermove', (event) => {
+    if (element.hasPointerCapture(event.pointerId)) move(event);
+  });
+  element.addEventListener('pointerup', () => remember(slotColor()));
+}
+
+dragArea($('sv'), (x, y) => setHsv({ h: hsv.h, s: x, v: 1 - y }));
+dragArea($('hue'), (x) => setHsv({ ...hsv, h: Math.min(359.9, x * 360) }));
+
+const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+
+for (const id of ['sv', 'hue']) {
+  $(id).addEventListener('keydown', (event) => {
+    const move = ARROWS[event.key];
+    if (!move) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const amount = event.shiftKey ? 10 : 2;
+    if (id === 'hue') setHsv({ ...hsv, h: (hsv.h + (move[0] - move[1]) * amount + 360) % 360 });
+    else setHsv({ h: hsv.h, s: clamp(hsv.s + move[0] * amount / 100, 0, 1), v: clamp(hsv.v - move[1] * amount / 100, 0, 1) });
+  });
+}
+
+$('hex').addEventListener('input', () => {
+  const rgb = hexToRgb($('hex').value.trim());
+  if (rgb) setColor(rgbToHex(rgb));
+});
+$('hex').addEventListener('change', () => {
+  remember(slotColor());
+  $('hex').value = slotColor();
+});
+
+function closePicker() {
+  if ($('picker').hidden) return;
+  $('picker').hidden = true;
+  $('btn-color').setAttribute('aria-expanded', 'false');
+  $('btn-color2').setAttribute('aria-expanded', 'false');
+}
+
+for (const [id, slot] of [['btn-color', 1], ['btn-color2', 2]]) {
+  $(id).addEventListener('click', () => {
+    const open = $('picker').hidden || ui.slot !== slot;
+    closePicker();
+    chooseSlot(slot);
+    $('picker').hidden = !open;
+    $(id).setAttribute('aria-expanded', String(open));
+    refreshOptions();
+  });
+}
+
+document.addEventListener('pointerdown', (event) => {
+  if (!event.target.closest('#picker, #btn-color, #btn-color2')) closePicker();
+});
+
+$('btn-swap').addEventListener('click', swapColors);
+
+$('shape-style').addEventListener('change', () => {
+  ui.shapeStyle = $('shape-style').value;
+  store('shapeStyle', ui.shapeStyle);
+  const found = selected();
+  if (found && (found.object.type === 'box' || found.object.type === 'ellipse')) {
+    change(() => replaceObject(found.layer, { ...found.object, ...shapeFill(ui.shapeStyle, found.object.fill || ui.color2) }));
+  }
+  $('shape-style').blur();
+});
+
+$('tolerance').addEventListener('input', () => {
+  ui.tolerance = Number($('tolerance').value);
+  store('tolerance', ui.tolerance);
+  refreshOptions();
+});
+
+function pickColor(point, slot) {
+  const p = page();
+  if (point.x < 0 || point.y < 0 || point.x >= p.width || point.y >= p.height) return;
+  const pixel = flatten(p, { x: Math.floor(point.x), y: Math.floor(point.y), w: 1, h: 1 }).getContext('2d').getImageData(0, 0, 1, 1).data;
+  const hex = rgbToHex([pixel[0], pixel[1], pixel[2]]);
+  const before = ui.slot;
+  chooseSlot(slot);
+  setColor(hex);
+  chooseSlot(before);
+  remember(hex);
+  setTool(ui.lastTool === 'pick' ? 'pen' : ui.lastTool);
+}
+
+// ---------------------------------------------------------------- dialogs and messages
+
+let toastTimer = null;
+
+function toast(message) {
+  $('toast').textContent = message;
+  $('toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, 3500);
+}
+
+// A question in a dialog. Resolves with the chosen button's value (and the typed text if
+// `input` is given), or null when dismissed.
+function question(text, buttons, input) {
+  const dialog = $('dlg-ask');
+  if (dialog.open) return Promise.resolve(null);
+  const field = $('dlg-ask-input');
+  $('dlg-ask-text').textContent = text;
+  field.hidden = input === undefined;
+  field.value = input || '';
+  dialog.returnValue = '';
+  return new Promise((resolve) => {
+    let answer = null;
+    const finish = (value) => {
+      answer = input === undefined || value === null ? value : field.value.trim();
+      dialog.close();
+    };
+    $('dlg-ask-actions').replaceChildren(...[['Cancel', null], ...buttons].map(([label, value], i) => {
+      const button = document.createElement('button');
+      button.textContent = label;
+      if (i === buttons.length) button.className = 'primary';
+      button.addEventListener('click', () => finish(value));
+      return button;
+    }));
+    field.onkeydown = (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        finish(buttons[buttons.length - 1][1]);
+      }
+    };
+    dialog.addEventListener('close', () => resolve(answer), { once: true });
+    dialog.showModal();
+    if (input !== undefined) field.select();
+  });
+}
+
+const confirmed = async (text, label) => (await question(text, [[label, true]])) === true;
+
+// ---------------------------------------------------------------- pages
+
+const views = new Map(); // page ID -> the zoom, scroll and layer it was left with
+
+// Keeps how the open page is being looked at, before another is shown.
+function saveView() {
+  const p = page();
+  if (p) views.set(p.id, { zoom: ui.zoom, panX: ui.panX, panY: ui.panY, fitted: ui.fitted, layerId: ui.layerId, size: `${p.width} ${p.height}` });
+}
+
+// Puts the page that is now open back as it was left, and lets go of the other pages' layer
+// canvases: a 4K screenshot holds about 66 MB of them.
+function restoreView(layerId) {
+  const p = page();
+  for (const key of [...layerCache.keys()]) if (!p || !key.startsWith(`${p.id}/`)) layerCache.delete(key);
+  const seen = p && views.get(p.id);
+  if (p) {
+    const open = p.layers.find((l) => l.id === (seen ? seen.layerId : layerId))
+      || [...p.layers].reverse().find((l) => !l.locked && l.visible) || p.layers[p.layers.length - 1];
+    ui.layerId = open ? open.id : null;
+  }
+  if (seen && !seen.fitted && seen.size === `${p.width} ${p.height}`) {
+    Object.assign(ui, { zoom: seen.zoom, panX: seen.panX, panY: seen.panY, fitted: false });
+  } else fit();
+}
+
+function showPage(id) {
+  finishText();
+  endDrag();
+  saveView();
+  ui.pageId = id;
+  ui.selection = null;
+  ui.area = null;
+  restoreView();
+  refresh();
+}
+
+const newLayer = (name, extra) => ({ id: newId('l'), name, visible: true, locked: false, opacity: 1, image: null, objects: [], ...extra });
+
+function makePage(name, width, height, imageKey) {
+  const layers = [newLayer('Drawing')];
+  if (imageKey) layers.unshift(newLayer('Screenshot', { locked: true, image: imageKey }));
+  return { id: newId('p'), name, width, height, layers };
+}
+
+function addPages(pages) {
+  if (!pages.length) return;
+  finishText();
+  change(() => doc.pages.push(...pages));
+  showPage(pages[0].id);
+}
+
+const addBlankPage = () => addPages([makePage(`page ${doc.pages.length + 1}`, 1280, 720)]);
+
+async function addPictures(blobs, names) {
+  const target = doc;
+  const pages = [];
+  for (let i = 0; i < blobs.length; i += 1) {
+    try {
+      const entry = await addBlob(blobs[i]);
+      const name = (names[i] || `picture ${doc.pages.length + i + 1}`).replace(/\.[a-z]+$/i, '');
+      pages.push(makePage(name, entry.img.naturalWidth, entry.img.naturalHeight, entry.key));
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+  if (doc === target) addPages(pages);
+}
+
+// `at` is where its top left goes; without it the picture is centred.
+async function pasteIntoLayer(blob, at) {
+  const p = page();
+  const l = drawableLayer();
+  if (!l) return;
+  const entry = await addBlob(blob);
+  if (page() !== p || !p.layers.includes(l)) return;
+  const scale = Math.min(1, p.width / entry.img.naturalWidth, p.height / entry.img.naturalHeight);
+  const width = round(entry.img.naturalWidth * scale);
+  const height = round(entry.img.naturalHeight * scale);
+  const object = imageObject(entry.key, round(at ? at.x : (p.width - width) / 2), round(at ? at.y : (p.height - height) / 2), width, height);
+  setTool('select');
+  change(() => l.objects.push(object));
+  ui.selection = { layerId: l.id, id: object.id };
+  refresh();
+}
+
+async function renamePage() {
+  const p = page();
+  if (!p) return;
+  const name = await question('Page name', [['Rename', true]], p.name);
+  const current = doc.pages.find((x) => x.id === p.id);
+  if (name && current && name !== current.name) change(() => { current.name = name; });
+}
+
+async function deletePage() {
+  const p = page();
+  if (!p) return;
+  const content = Boolean(p.note) || p.layers.some((l) => l.image || l.objects.length);
+  if (content && !(await confirmed(`Delete the page "${p.name}"? Undo brings it back.`, 'Delete'))) return;
+  const index = doc.pages.findIndex((x) => x.id === p.id);
+  if (index < 0) return;
+  change(() => doc.pages.splice(index, 1));
+  const next = doc.pages[Math.min(index, doc.pages.length - 1)];
+  showPage(next ? next.id : null);
+}
+
+// ---------------------------------------------------------------- review strip
+
+const cards = new Map(); // page ID -> the elements of its card
+let shownPage = null;
+
+function element(tag, className) {
+  const made = document.createElement(tag);
+  made.className = className;
+  return made;
+}
+
+function movePage(id, to) {
+  const from = doc.pages.findIndex((p) => p.id === id);
+  if (from < 0 || to < 0 || to >= doc.pages.length || to === from) return;
+  finishText();
+  change(() => doc.pages.splice(to, 0, ...doc.pages.splice(from, 1)));
+}
+
+// Press and move to put the children of a list, each with a data-id, in another order: the cards
+// of the strip and the rows of the layers. `move(id, to)` gets the place the child should end up
+// at. A finger or pen that scrolls instead takes the pointer over, which cancels the drag.
+function sortable(list, scroller, horizontal, move) {
+  list.addEventListener('pointerdown', (down) => {
+    if (down.button !== 0 || !down.isPrimary || down.target.closest('input')) return;
+    const item = down.target.closest('[data-id]');
+    if (!item) return;
+    const { id } = item.dataset;
+    let at = down;
+    let dragging = false;
+    let cancelled = false;
+    let to = null;
+    let frame = 0;
+    const unmark = () => {
+      for (const child of list.children) child.classList.remove('dragging', 'drop', 'drop-after');
+    };
+    // Marks where the child would land. Off to the side of the list it lands nowhere.
+    const mark = () => {
+      unmark();
+      to = null;
+      const others = [...list.children];
+      const from = others.findIndex((child) => child.dataset.id === id);
+      if (from < 0) return;
+      const [dragged] = others.splice(from, 1);
+      dragged.classList.add('dragging');
+      const box = scroller.getBoundingClientRect();
+      const across = horizontal ? at.clientY : at.clientX;
+      if (across < (horizontal ? box.top : box.left) || across > (horizontal ? box.bottom : box.right)) return;
+      to = others.filter((child) => {
+        const r = child.getBoundingClientRect();
+        return horizontal ? r.left + r.width / 2 < at.clientX : r.top + r.height / 2 < at.clientY;
+      }).length;
+      if (to === from) return;
+      if (to < others.length) others[to].classList.add('drop');
+      else others[to - 1].classList.add('drop-after');
+    };
+    const autoScroll = () => {
+      const box = scroller.getBoundingClientRect();
+      const along = horizontal ? at.clientX : at.clientY;
+      let by = 0;
+      if (along < (horizontal ? box.left : box.top) + px(32)) by = -px(10);
+      else if (along > (horizontal ? box.right : box.bottom) - px(32)) by = px(10);
+      if (by && to !== null) {
+        scroller[horizontal ? 'scrollLeft' : 'scrollTop'] += by;
+        mark();
+      }
+      frame = requestAnimationFrame(autoScroll);
+    };
+    const stop = () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      unmark();
+    };
+    const onMove = (event) => {
+      if (event.pointerId !== down.pointerId) return;
+      at = event;
+      if (cancelled) return;
+      if (!dragging) {
+        if (Math.hypot(at.clientX - down.clientX, at.clientY - down.clientY) < 6) return;
+        dragging = true;
+        list.setPointerCapture(down.pointerId);
+        frame = requestAnimationFrame(autoScroll);
+      }
+      mark();
+    };
+    const onKey = (event) => {
+      if (event.key !== 'Escape' || !dragging) return;
+      event.preventDefault();
+      event.stopPropagation();
+      stop();
+    };
+    const end = (event) => {
+      if (event.pointerId !== down.pointerId) return;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', end);
+      window.removeEventListener('pointercancel', end);
+      window.removeEventListener('keydown', onKey, true);
+      const drop = event.type === 'pointerup' && !cancelled && dragging ? to : null;
+      stop();
+      if (dragging && event.type === 'pointerup') {
+        // The click that follows a drag opens and toggles nothing.
+        const swallow = (click) => {
+          click.preventDefault();
+          click.stopPropagation();
+        };
+        window.addEventListener('click', swallow, true);
+        setTimeout(() => window.removeEventListener('click', swallow, true));
+      }
+      if (drop !== null) move(id, drop);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', end);
+    window.addEventListener('pointercancel', end);
+    window.addEventListener('keydown', onKey, true);
+  });
+}
+
+function makeCard(id) {
+  const card = {
+    root: element('div', 'card'), tick: document.createElement('input'), open: element('button', 'card-open'),
+    name: element('span', 'card-name'), signs: element('span', 'card-signs'), note: element('span', 'card-note'),
+    shot: element('span', 'shot'), canvas: document.createElement('canvas'), drawn: null,
+  };
+  card.root.setAttribute('role', 'listitem');
+  card.root.dataset.id = id;
+  card.tick.type = 'checkbox';
+  card.open.type = 'button';
+  const title = element('span', 'card-title');
+  title.append(card.name, card.signs);
+  card.canvas.width = card.canvas.height = 0;
+  card.canvas.setAttribute('aria-hidden', 'true');
+  card.shot.append(card.canvas);
+  card.open.append(card.shot, title, card.note);
+  card.root.append(card.tick, card.open);
+  card.open.addEventListener('click', () => { if (id !== ui.pageId) showPage(id); });
+  card.open.addEventListener('dblclick', renamePage);
+  card.tick.addEventListener('change', () => {
+    const p = doc.pages.find((x) => x.id === id);
+    if (!p) return;
+    p.tick = card.tick.checked;
+    markDirty();
+    refreshPages();
+  });
+  cards.set(id, card);
+  return card;
+}
+
+function revealCard() {
+  const list = $('pages');
+  const card = cards.get(ui.pageId);
+  if (!card) return;
+  // By hand: scrollIntoView would also move the page around the strip.
+  const box = list.getBoundingClientRect();
+  const at = card.root.getBoundingClientRect();
+  if (at.left < box.left) list.scrollLeft -= box.left - at.left;
+  else if (at.right > box.right) list.scrollLeft += at.right - box.right;
+}
+
+function sign(text, label, className) {
+  const made = element('span', className || '');
+  made.textContent = text;
+  made.title = label;
+  made.setAttribute('role', 'img');
+  made.setAttribute('aria-label', label);
+  return made;
+}
+
+// Cards are kept and moved only when the order changes, so a click that also finishes a text
+// still lands, and focus and thumbnails stay.
+function refreshPages() {
+  const list = $('pages');
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  for (const [id, card] of cards) {
+    if (doc.pages.some((p) => p.id === id)) continue;
+    card.root.remove();
+    cards.delete(id);
+  }
+  let moved = false;
+  doc.pages.forEach((p, i) => {
+    const card = cards.get(p.id) || makeCard(p.id);
+    if (list.children[i] !== card.root) {
+      list.insertBefore(card.root, list.children[i] || null);
+      moved = true;
+    }
+    const current = p.id === ui.pageId;
+    card.root.classList.toggle('current', current);
+    if (current) card.open.setAttribute('aria-current', 'page');
+    else card.open.removeAttribute('aria-current');
+    card.open.title = p.name;
+    card.name.textContent = p.name;
+    card.note.textContent = p.note || '';
+    card.tick.checked = isTicked(p);
+    card.tick.title = 'Include in Send ticked';
+    card.tick.setAttribute('aria-label', `Include ${p.name} in Send ticked`);
+    const signs = [];
+    if (isMarked(p)) signs.push(sign('\u270e', 'Drawn on'));
+    if ((p.note || '').trim()) signs.push(sign('\u2261', 'Has a note'));
+    if (unchangedSinceSent(p)) signs.push(sign('\u2713', `Sent as number ${p.sent.send}`));
+    else if (p.sent) signs.push(sign('\u21bb', `Edited since send ${p.sent.send}`, 'edited'));
+    card.signs.replaceChildren(...signs);
+  });
+  if (focused && document.activeElement !== focused && focused.isConnected) focused.focus({ preventScroll: true });
+  if (moved || shownPage !== ui.pageId) {
+    shownPage = ui.pageId;
+    revealCard();
+  }
+  $('btn-page-rename').disabled = $('btn-page-delete').disabled = $('btn-page-menu').disabled = !page();
+  refreshNote();
+  refreshSend();
+  scheduleThumbs();
+}
+
+// The note box remembers which page it shows, and writes to that one only.
+function refreshNote() {
+  const p = page();
+  const box = $('page-note');
+  const id = p ? p.id : '';
+  const note = (p && p.note) || '';
+  $('page-note-label').textContent = p ? `Note for ${p.name}` : 'Note for the screenshot';
+  box.disabled = !p;
+  if (box.dataset.page !== id || box.value !== note) {
+    box.dataset.page = id;
+    box.value = note;
+  }
+}
+
+$('page-note').addEventListener('input', () => {
+  const p = doc.pages.find((x) => x.id === $('page-note').dataset.page);
+  if (!p) return;
+  p.note = $('page-note').value;
+  markDirty();
+  refreshPages();
+});
+
+let thumbTimer = null;
+
+function scheduleThumbs(delay = 300) {
+  clearTimeout(thumbTimer);
+  thumbTimer = setTimeout(drawThumbs, delay);
+}
+
+// Draws one thumbnail that is out of date, then comes back for the next, so the page stays
+// responsive. Nothing is drawn while the strip is closed or the pointer is down.
+function drawThumbs() {
+  if (!$('strip').classList.contains('open')) return;
+  if (drag) {
+    scheduleThumbs();
+    return;
+  }
+  const dpr = window.devicePixelRatio || 1;
+  for (const p of doc.pages) {
+    const card = cards.get(p.id);
+    if (!card) continue;
+    const scale = Math.min(card.shot.clientWidth / p.width, card.shot.clientHeight / p.height);
+    if (!(scale > 0)) continue;
+    const width = Math.max(1, Math.round(p.width * scale * dpr));
+    const height = Math.max(1, Math.round(p.height * scale * dpr));
+    // What the picture depends on, compared by reference.
+    const now = [width, height, p.width, p.height];
+    for (const l of p.layers) {
+      if (!l.visible) continue;
+      const base = l.image && images.get(l.image);
+      now.push(l.opacity, l.image, Boolean(base && base.loaded));
+      for (const o of l.objects) now.push(o, o.type === 'image' && Boolean(images.get(o.image) && images.get(o.image).loaded));
+    }
+    if (card.drawn && card.drawn.length === now.length && card.drawn.every((v, i) => v === now[i])) continue;
+    const full = flattenOnce(p);
+    card.canvas.width = width;
+    card.canvas.height = height;
+    card.canvas.style.width = `${width / dpr}px`;
+    card.canvas.style.height = `${height / dpr}px`;
+    const ctx = card.canvas.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(full, 0, 0, width, height);
+    full.width = full.height = 0;
+    card.drawn = now;
+    scheduleThumbs(0);
+    return;
+  }
+}
+
+const STRIP_REM = [7, 30]; // the least and most height
+
+function setStripHeight(rem) {
+  const value = clamp(Math.round(rem * 10) / 10, ...STRIP_REM);
+  $('strip').style.setProperty('--strip-h', `${value}rem`);
+  store('stripHeight', value);
+  scheduleThumbs();
+}
+
+function setStrip(open) {
+  const label = open ? 'Collapse the review strip' : 'Expand the review strip';
+  $('strip').classList.toggle('open', open);
+  $('btn-strip').setAttribute('aria-expanded', String(open));
+  $('btn-strip').setAttribute('aria-label', label);
+  $('btn-strip').title = label;
+  $('btn-strip').textContent = open ? '\u25be' : '\u25b8';
+  // As with the side panel, the choice made in a wider window is the one remembered.
+  if (!document.documentElement.classList.contains('tiny')) store('stripOpen', open);
+  scheduleThumbs(0);
+}
+
+$('btn-strip').addEventListener('click', () => setStrip(!$('strip').classList.contains('open')));
+$('strip-grip').addEventListener('pointerdown', (event) => {
+  event.preventDefault();
+  const grip = $('strip-grip');
+  const from = event.clientY;
+  const height = $('strip').getBoundingClientRect().height;
+  const move = (e) => setStripHeight((height + e.clientY - from) / px(16));
+  const end = () => {
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) grip.removeEventListener(type, end);
+    grip.removeEventListener('pointermove', move);
+  };
+  grip.setPointerCapture(event.pointerId);
+  grip.addEventListener('pointermove', move);
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) grip.addEventListener(type, end);
+});
+$('strip-grip').addEventListener('keydown', (event) => {
+  const by = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+  if (!by) return;
+  event.preventDefault();
+  event.stopPropagation();
+  setStripHeight($('strip').getBoundingClientRect().height / px(16) + by);
+});
+// A mouse wheel moves along the row.
+$('pages').addEventListener('wheel', (event) => {
+  if (!event.deltaX) $('pages').scrollLeft += event.deltaY;
+}, { passive: true });
+sortable($('pages'), $('pages'), true, movePage);
+$('btn-page-add').addEventListener('click', addBlankPage);
+$('btn-page-rename').addEventListener('click', renamePage);
+$('btn-page-delete').addEventListener('click', deletePage);
+
+// ---------------------------------------------------------------- layers panel
+
+let renaming = null;
+
+function moveLayer(id, to) {
+  const p = page();
+  const from = p.layers.findIndex((l) => l.id === id);
+  if (from < 0 || to < 0 || to >= p.layers.length || to === from) return;
+  change(() => p.layers.splice(to, 0, ...p.layers.splice(from, 1)));
+}
+
+async function deleteLayer(l) {
+  const p = page();
+  if (p.layers.length < 2) {
+    toast('A page needs at least one layer.');
+    return;
+  }
+  if ((l.image || l.objects.length) && !(await confirmed(`Delete the layer "${l.name}" and what is on it?`, 'Delete'))) return;
+  const index = p.layers.indexOf(l);
+  if (page() !== p || index < 0) return;
+  change(() => p.layers.splice(index, 1));
+  if (ui.layerId === l.id) ui.layerId = p.layers[Math.max(0, index - 1)].id;
+  refresh();
+}
+
+function layerButton(label, title, action, pressed) {
+  const button = document.createElement('button');
+  button.textContent = label;
+  button.title = title;
+  button.setAttribute('aria-label', title);
+  if (pressed !== undefined) button.setAttribute('aria-pressed', String(pressed));
+  button.addEventListener('click', action);
+  return button;
+}
+
+function layerName(l) {
+  if (renaming !== l.id) {
+    const name = layerButton(l.name, `Layer ${l.name}: click to use, double-click to rename`, () => {
+      if (ui.layerId === l.id) return;
+      finishText();
+      ui.layerId = l.id;
+      // The rows stay in place: rebuilding them would break the double-click that renames.
+      for (const item of $('layers').children) item.classList.toggle('active', item.dataset.id === l.id);
+      refreshOpacity();
+    });
+    name.className = 'name';
+    name.addEventListener('click', (event) => {
+      if (event.detail !== 2) return;
+      renaming = l.id;
+      refreshLayers();
+    });
+    return name;
+  }
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.value = l.name;
+  input.maxLength = 80;
+  input.setAttribute('aria-label', 'Layer name');
+  const finish = (keep) => {
+    if (renaming !== l.id) return;
+    renaming = null;
+    const value = input.value.trim();
+    if (keep && value && value !== l.name) change(() => { l.name = value; });
+    else refreshLayers();
+  };
+  input.addEventListener('blur', () => finish(true));
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') finish(true);
+    if (event.key === 'Escape') finish(false);
+  });
+  requestAnimationFrame(() => input.select());
+  return input;
+}
+
+function refreshLayers() {
+  const p = page();
+  const items = (p ? [...p.layers].reverse() : []).map((l) => {
+    const item = document.createElement('li');
+    const index = p.layers.indexOf(l);
+    item.className = l.id === ui.layerId ? 'active' : '';
+    item.dataset.id = l.id;
+    item.append(
+      layerButton(l.visible ? 'Shown' : 'Hidden', `${l.visible ? 'Hide' : 'Show'} ${l.name}`, () => change(() => { l.visible = !l.visible; }), l.visible),
+      layerButton(l.locked ? 'Locked' : 'Lock', `${l.locked ? 'Unlock' : 'Lock'} ${l.name}`, () => change(() => { l.locked = !l.locked; }), l.locked),
+      layerName(l),
+      layerButton('\u2191', `Move ${l.name} up`, () => moveLayer(l.id, index + 1)),
+      layerButton('\u2193', `Move ${l.name} down`, () => moveLayer(l.id, index - 1)),
+      layerButton('\u00d7', `Delete ${l.name}`, () => deleteLayer(l)),
+    );
+    return item;
+  });
+  $('layers').replaceChildren(...items);
+  $('btn-layer-add').disabled = !p;
+  refreshOpacity();
+}
+
+function refreshOpacity() {
+  const l = layer();
+  $('opacity').disabled = !l;
+  $('opacity').value = l ? Math.round(l.opacity * 100) : 100;
+  $('opacity-value').textContent = `${$('opacity').value}%`;
+}
+
+// The list shows the top layer first, so a place in it counts from the other end.
+sortable($('layers'), $('panel'), false, (id, to) => moveLayer(id, page().layers.length - 1 - to));
+
+$('btn-layer-add').addEventListener('click', () => {
+  const p = page();
+  if (!p) return;
+  finishText();
+  const added = newLayer(`Layer ${p.layers.length + 1}`);
+  change(() => p.layers.splice(p.layers.findIndex((l) => l.id === ui.layerId) + 1, 0, added));
+  ui.layerId = added.id;
+  refresh();
+});
+
+$('opacity').addEventListener('input', () => {
+  const l = layer();
+  if (!l) return;
+  const value = Number($('opacity').value) / 100;
+  change(() => { l.opacity = value; }, 'opacity' + l.id);
+});
+
+// ---------------------------------------------------------------- refresh
+
+function refresh() {
+  for (const button of document.querySelectorAll('.tool')) {
+    button.setAttribute('aria-pressed', String(button.dataset.tool === ui.tool));
+  }
+  $('btn-undo').disabled = !undoStack.length;
+  $('btn-redo').disabled = !redoStack.length;
+  $('btn-copy').disabled = $('btn-export').disabled = !page();
+  refreshOptions();
+  refreshPages();
+  refreshLayers();
+  requestRender();
+}
+
+// ---------------------------------------------------------------- server
+
+async function api(path, options = {}) {
+  const response = await fetch(path, { cache: 'no-store', signal: AbortSignal.timeout(60000), ...options });
+  let body = null;
+  try {
+    body = await response.json();
+  } catch {
+    // Handled below.
+  }
+  if (!response.ok || body === null) {
+    const error = new Error((body && body.error) || `The server answered ${response.status}.`);
+    error.status = response.status;
+    throw error;
+  }
+  return body;
+}
+
+const sendJson = (path, method, data) => api(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+
+async function uploadBlob(sketchId, blob) {
+  const answer = await api(`/api/sketches/${sketchId}/images`, { method: 'POST', headers: { 'Content-Type': blob.type }, body: blob });
+  return answer.image;
+}
+
+// ---------------------------------------------------------------- saving
+
+let changeSeq = 0;
+let savedSeq = 0;
+let saving = null;
+let saveTimer = null;
+let retryDelay = 0;
+let saveError = '';
+let conflict = false;
+let lastSaved = '';
+
+const dirty = () => changeSeq !== savedSeq;
+
+function showSaveState() {
+  const state = $('save-state');
+  let text = doc.id ? 'Saved' : 'New';
+  if (saving && !saveError) text = 'Saving';
+  else if (conflict) text = 'Not saved';
+  else if (saveError) text = 'Not saved, retrying';
+  else if (dirty()) text = 'Not saved';
+  state.textContent = text;
+  state.title = saveError;
+  state.classList.toggle('bad', conflict || Boolean(saveError));
+}
+
+function scheduleSave(delay) {
+  clearTimeout(saveTimer);
+  if (!conflict) saveTimer = setTimeout(() => flush().catch(() => {}), delay);
+}
+
+function markDirty() {
+  changeSeq += 1;
+  scheduleSave(800);
+  showSaveState();
+}
+
+// JSON with sorted keys, to compare documents whatever order the server wrote them in.
+function stable(value) {
+  return JSON.stringify(value, (key, v) => (v && typeof v === 'object' && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v));
+}
+
+const contentOf = (sketch) => stable({ title: sketch.title, notes: sketch.notes, pages: sketch.pages });
+
+// The pages with each picture under the name this sketch knows it by.
+function namedPages(pages, sketchId) {
+  const name = (key) => (key && images.get(key) && images.get(key).remote[sketchId]) || key;
+  return pages.map((p) => ({
+    ...p,
+    layers: p.layers.map((l) => ({
+      ...l,
+      image: name(l.image),
+      objects: l.objects.map((o) => (o.type === 'image' ? { ...o, image: name(o.image) } : o)),
+    })),
+  }));
+}
+
+// Puts every picture the pages use on the server for this sketch, once each.
+async function uploadImages(sketchId, pages) {
+  for (const key of imageKeys(pages)) {
+    const entry = images.get(key);
+    if (!entry || entry.remote[sketchId]) continue;
+    if (!entry.blob) {
+      const response = await fetch(entry.url);
+      if (!response.ok) throw new Error('A picture could not be read back to save it.');
+      entry.blob = await response.blob();
+    }
+    entry.remote[sketchId] = await uploadBlob(sketchId, entry.blob);
+  }
+}
+
+async function saveOnce() {
+  const target = doc;
+  const seq = changeSeq;
+  const pages = copyPages(target.pages);
+  const title = target.title.trim() || 'Untitled sketch';
+  const notes = target.notes;
+  if (!target.id) {
+    const created = await sendJson('/api/sketches', 'POST', { title });
+    target.id = created.id;
+    target.revision = created.revision;
+    lastSaved = contentOf(created);
+    if (doc === target) window.history.replaceState(null, '', `/?sketch=${target.id}`);
+  }
+  await uploadImages(target.id, pages);
+  const content = { title, notes, pages: namedPages(pages, target.id) };
+  const put = () => sendJson(`/api/sketches/${target.id}`, 'PUT', { ...content, revision: target.revision });
+  let answer;
+  try {
+    answer = await put();
+  } catch (error) {
+    if (error.status !== 409) throw error;
+    // Not a real conflict if the server holds what was last saved here, or what is being sent
+    // now (an answer that got lost).
+    const server = await api(`/api/sketches/${target.id}`);
+    const held = contentOf(server);
+    if (held !== lastSaved && held !== contentOf(content)) {
+      if (doc === target) conflict = true;
+      throw error;
+    }
+    target.revision = server.revision;
+    answer = await put();
+  }
+  target.revision = answer.revision;
+  if (doc === target) {
+    lastSaved = contentOf(content);
+    savedSeq = seq;
+    refreshPages();
+  }
+}
+
+// Saves until everything changed before the call is on the server.
+async function flush() {
+  const target = doc;
+  const goal = changeSeq;
+  while (doc === target && savedSeq < goal) {
+    if (saving) {
+      await saving.catch(() => {});
+      continue;
+    }
+    if (conflict) throw new Error('This sketch was changed somewhere else.');
+    saving = saveOnce();
+    showSaveState();
+    try {
+      await saving;
+      retryDelay = 0;
+      saveError = '';
+    } catch (error) {
+      if (doc !== target) return;
+      saveError = error.message;
+      if (conflict) {
+        $('banner-text').textContent = 'This sketch was changed somewhere else, so yours is not saved.';
+        $('banner').hidden = false;
+      } else {
+        if (!retryDelay) toast(`Not saved: ${error.message} Trying again.`);
+        retryDelay = Math.min(retryDelay ? retryDelay * 2 : 1000, 15000);
+        scheduleSave(retryDelay);
+      }
+      throw error;
+    } finally {
+      saving = null;
+      showSaveState();
+    }
+  }
+}
+
+function setDoc(next) {
+  finishText();
+  endDrag();
+  clearTimeout(saveTimer);
+  doc = next;
+  changeSeq = savedSeq = 0;
+  retryDelay = 0;
+  saveError = '';
+  conflict = false;
+  renaming = null;
+  undoStack.length = 0;
+  redoStack.length = 0;
+  layerCache.clear();
+  views.clear();
+  cards.clear();
+  $('pages').replaceChildren();
+  send.choice = null;
+  send.target = null;
+  send.picked = null;
+  $('banner').hidden = true;
+  $('send-result').textContent = '';
+  $('paste-box').hidden = true;
+  $('title').value = doc.title;
+  $('notes').value = doc.notes;
+  window.history.replaceState(null, '', doc.id ? `/?sketch=${doc.id}` : '/');
+  ui.pageId = null;
+  showPage(doc.pages.length ? doc.pages[0].id : null);
+  showSaveState();
+  refreshAsk();
+  refreshSend();
+}
+
+async function loadSketch(id) {
+  const sketch = await api(`/api/sketches/${encodeURIComponent(id)}`);
+  lastSaved = contentOf(sketch);
+  const pages = sketch.pages || [];
+  for (const key of imageKeys(pages)) {
+    const entry = images.get(key) || addImage(key, `/api/sketches/${sketch.id}/images/${key}`, null);
+    entry.remote[sketch.id] = key;
+  }
+  setDoc({ id: sketch.id, title: sketch.title || '', revision: sketch.revision, notes: sketch.notes || '', ask: sketch.ask || null, pages });
+}
+
+// Saves before leaving the current sketch; if that fails, asks before dropping the changes.
+async function leaveSketch() {
+  finishText();
+  try {
+    do {
+      await flush();
+    } while (dirty());
+    return true;
+  } catch (error) {
+    return confirmed(`This sketch is not saved (${error.message}). Leave it and lose the changes?`, 'Lose changes');
+  }
+}
+
+// The window program (app.py) calls these two, and keeps its window open if they fail.
+async function appSave() {
+  finishText();
+  endDrag();
+  // A send marks its pages when it ends, so leaving before then would lose the marks.
+  const limit = Date.now() + 15000;
+  do {
+    while (send.busy) {
+      if (Date.now() > limit) throw new Error('A send is still running.');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    await flush();
+  } while (dirty() || send.busy);
+}
+
+async function appOpen(id) {
+  await appSave();
+  for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
+  if (id !== doc.id) await loadSketch(id);
+}
+
+$('btn-load-newer').addEventListener('click', async () => {
+  try {
+    await loadSketch(doc.id);
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
+$('btn-save-copy').addEventListener('click', async () => {
+  const target = doc;
+  $('btn-save-copy').disabled = true;
+  try {
+    finishText();
+    const title = `${target.title.trim() || 'Untitled sketch'} (copy)`;
+    const created = await sendJson('/api/sketches', 'POST', { title });
+    if (doc !== target) return;
+    // Pictures are uploaded again to the new sketch by the save.
+    Object.assign(target, { id: created.id, revision: created.revision, title, ask: null });
+    lastSaved = contentOf(created);
+    conflict = false;
+    saveError = '';
+    $('banner').hidden = true;
+    $('title').value = title;
+    window.history.replaceState(null, '', `/?sketch=${target.id}`);
+    refreshAsk();
+    markDirty();
+    await flush();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    $('btn-save-copy').disabled = false;
+  }
+});
+
+window.addEventListener('beforeunload', (event) => {
+  finishText();
+  if (!dirty() && !send.busy) return;
+  flush().catch(() => {});
+  event.preventDefault();
+  event.returnValue = '';
+});
+
+$('title').addEventListener('input', () => {
+  doc.title = $('title').value;
+  markDirty();
+});
+$('notes').addEventListener('input', () => {
+  doc.notes = $('notes').value;
+  markDirty();
+});
+
+// ---------------------------------------------------------------- opening sketches
+
+async function openList() {
+  finishText();
+  const list = $('sketch-list');
+  list.textContent = 'Loading';
+  $('dlg-open').showModal();
+  try {
+    const { sketches } = await api('/api/sketches');
+    list.textContent = sketches.length ? '' : 'No sketches yet.';
+    for (const s of sketches) {
+      const button = document.createElement('button');
+      const when = new Date(s.updated);
+      const facts = [
+        `${s.pages} page${s.pages === 1 ? '' : 's'}`,
+        s.sends ? `sent ${s.sends}` : 'not sent',
+        Number.isNaN(when.getTime()) ? '' : when.toLocaleString(),
+        s.asking ? 'Your AI is asking' : '',
+      ];
+      button.textContent = `${s.title}  -  ${facts.filter(Boolean).join(', ')}`;
+      button.addEventListener('click', async () => {
+        $('dlg-open').close();
+        if (!(await leaveSketch())) return;
+        try {
+          await loadSketch(s.id);
+        } catch (error) {
+          toast(error.message);
+        }
+      });
+      list.append(button);
+    }
+  } catch (error) {
+    list.textContent = error.message;
+  }
+}
+
+$('btn-open').addEventListener('click', openList);
+$('btn-open-cancel').addEventListener('click', () => $('dlg-open').close());
+$('btn-new').addEventListener('click', async () => {
+  if (await leaveSketch()) setDoc(blankDoc());
+});
+
+// ---------------------------------------------------------------- adding pictures
+
+let screens = [];
+const picked = new Set();
+let shotRun = 0; // Raised to abandon a rendering that is being waited for.
+
+function refreshScreenList() {
+  const search = $('screen-search').value.trim().toLowerCase();
+  $('screen-list').replaceChildren(...screens.filter((name) => name.toLowerCase().includes(search)).map((name) => {
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = picked.has(name);
+    box.addEventListener('change', () => {
+      if (box.checked) picked.add(name);
+      else picked.delete(name);
+      refreshScreenButton();
+    });
+    const text = document.createElement('span');
+    text.textContent = name;
+    label.append(box, text);
+    return label;
+  }));
+}
+
+function refreshScreenButton() {
+  const busy = !$('shot-progress').hidden;
+  $('btn-render').disabled = busy || !picked.size;
+  $('btn-render').textContent = picked.size ? `Add ${picked.size} screen${picked.size === 1 ? '' : 's'}` : 'Add screens';
+}
+
+// A project is optional: without one there is only a line about choosing one. A chosen one
+// that cannot be used says why.
+async function loadScreens() {
+  try {
+    const answer = await api('/api/screens');
+    screens = answer.screens;
+    for (const id of ['screen-search', 'screen-list', 'shot-size-label', 'btn-render']) $(id).hidden = Boolean(answer.why);
+    $('no-project').hidden = !answer.why;
+    $('no-project-why').textContent = !answer.why || answer.chosen ? answer.why || ''
+      : 'Optional: the screens of a Godot project can be added too.';
+    refreshScreenList();
+  } catch (error) {
+    $('shot-error').textContent = `The screen list could not be read: ${error.message}`;
+  }
+}
+
+async function openAdd() {
+  finishText();
+  picked.clear();
+  shotRun += 1;
+  $('screen-search').value = '';
+  $('shot-progress').hidden = true;
+  $('shot-error').textContent = '';
+  refreshScreenList();
+  refreshScreenButton();
+  $('dlg-add').showModal();
+  $('btn-file').focus();
+  await loadScreens();
+}
+
+// ---------------------------------------------------------------- settings
+
+async function openSettings() {
+  finishText();
+  $('settings-error').textContent = '';
+  let settings;
+  try {
+    settings = await api('/api/settings');
+  } catch (error) {
+    toast(error.message);
+    return;
+  }
+  $('set-project').value = settings.project || '';
+  $('set-godot').value = settings.godot || '';
+  $('set-godot').placeholder = settings.found ? `Found: ${settings.found}` : 'Not found, choose godot.exe';
+  if (settings.project) $('settings-error').textContent = settings.problem || '';
+  // Only the program's own window can show a file dialog.
+  const browse = Boolean(window.pywebview && window.pywebview.api && window.pywebview.api.browse);
+  for (const button of document.querySelectorAll('[data-browse]')) button.hidden = !browse;
+  $('dlg-settings').showModal();
+}
+
+async function saveSettings() {
+  $('settings-error').textContent = '';
+  try {
+    await sendJson('/api/settings', 'PUT', {
+      project: $('set-project').value.trim() || null,
+      godot: $('set-godot').value.trim() || null,
+    });
+  } catch (error) {
+    $('settings-error').textContent = error.message;
+    return;
+  }
+  $('dlg-settings').close();
+  if ($('dlg-add').open) {
+    picked.clear();
+    refreshScreenButton();
+    await loadScreens();
+  }
+}
+
+$('btn-settings').addEventListener('click', openSettings);
+$('btn-choose-project').addEventListener('click', openSettings);
+$('btn-settings-cancel').addEventListener('click', () => $('dlg-settings').close());
+$('btn-settings-save').addEventListener('click', saveSettings);
+for (const button of document.querySelectorAll('[data-browse]')) {
+  button.addEventListener('click', async () => {
+    const found = await window.pywebview.api.browse(button.dataset.browse);
+    if (found) $(`set-${button.dataset.browse}`).value = found;
+  });
+}
+
+async function renderScreens() {
+  const run = ++shotRun;
+  const names = screens.filter((name) => picked.has(name));
+  $('shot-error').textContent = '';
+  $('shot-status').textContent = `Rendering ${names.length} screen${names.length === 1 ? '' : 's'} in Godot`;
+  $('shot-progress').hidden = false;
+  refreshScreenButton();
+  const started = Date.now();
+  try {
+    const { job } = await sendJson('/api/shots', 'POST', { screens: names, size: $('shot-size').value });
+    let result;
+    let failures = 0;
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      if (run !== shotRun) return;
+      try {
+        result = await api(`/api/shots/${encodeURIComponent(job)}`);
+        failures = 0;
+      } catch (error) {
+        failures += 1;
+        if (failures > 5) throw error;
+        continue;
+      }
+      if (result.state !== 'running') break;
+      $('shot-status').textContent = `Rendering in Godot, ${Math.round((Date.now() - started) / 1000)} s`;
+    }
+    if (result.state === 'failed') throw new Error(result.error || 'Rendering failed.');
+    const blobs = [];
+    for (const image of result.images) {
+      const response = await fetch(image.url);
+      if (!response.ok) throw new Error(`The picture of ${image.name} could not be read.`);
+      blobs.push(await response.blob());
+    }
+    if (run !== shotRun) return;
+    $('dlg-add').close();
+    await addPictures(blobs, result.images.map((image) => image.name));
+  } catch (error) {
+    if (run !== shotRun) return;
+    $('shot-error').textContent = error.status === 409 ? 'Another rendering is still running. Try again in a moment.' : error.message;
+    $('shot-progress').hidden = true;
+    refreshScreenButton();
+  }
+}
+
+$('btn-add').addEventListener('click', openAdd);
+$('empty-add').addEventListener('click', openAdd);
+$('empty-blank').addEventListener('click', addBlankPage);
+$('screen-search').addEventListener('input', refreshScreenList);
+$('btn-render').addEventListener('click', renderScreens);
+$('btn-add-cancel').addEventListener('click', () => $('dlg-add').close());
+$('dlg-add').addEventListener('close', () => { shotRun += 1; });
+$('btn-blank').addEventListener('click', () => {
+  $('dlg-add').close();
+  addBlankPage();
+});
+$('btn-file').addEventListener('click', () => $('file-input').click());
+$('file-input').addEventListener('change', () => {
+  const files = [...$('file-input').files];
+  $('file-input').value = '';
+  $('dlg-add').close();
+  addPictures(files, files.map((f) => f.name));
+});
+
+const isTextField = (element) => Boolean(element && element.closest
+  && element.closest('textarea, [contenteditable], input:not([type=range]):not([type=radio]):not([type=checkbox])'));
+
+document.addEventListener('paste', async (event) => {
+  const open = document.querySelector('dialog[open]');
+  if (open && open !== $('dlg-add')) return;
+  const item = [...event.clipboardData.items].find((i) => i.kind === 'file' && i.type.startsWith('image/'));
+  if (isTextField(event.target) && (!item || event.clipboardData.types.includes('text/plain'))) return;
+  // An area copied here still pastes if the browser refused it to the clipboard.
+  if (!item && !(ui.clip && page() && !open)) return;
+  event.preventDefault();
+  let blob = item && item.getAsFile();
+  if (open) open.close();
+  finishText();
+  if (drag) return;
+  if (!page()) {
+    addPictures([blob], []);
+    return;
+  }
+  if (!blob) blob = await canvasBlob(ui.clip.canvas);
+  const bitmap = await createImageBitmap(blob);
+  const own = ui.clip && bitmap.width === ui.clip.w && bitmap.height === ui.clip.h ? ui.clip : null;
+  if (own || ui.tool === 'area') {
+    pasteIntoLayer(blob, own || ui.area).catch((error) => toast(error.message));
+    return;
+  }
+  const choice = await question('Paste the picture where?', [['Into the current layer', 'layer'], ['New page', 'page']]);
+  if (choice === 'page') addPictures([blob], []);
+  else if (choice === 'layer') pasteIntoLayer(blob).catch((error) => toast(error.message));
+});
+
+window.addEventListener('dragover', (event) => {
+  if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+});
+window.addEventListener('drop', (event) => {
+  if (!event.dataTransfer.types.includes('Files')) return;
+  event.preventDefault();
+  const open = document.querySelector('dialog[open]');
+  if (open && open !== $('dlg-add')) return;
+  const files = [...event.dataTransfer.files].filter((f) => f.type.startsWith('image/'));
+  if (files.length) {
+    if (open) open.close();
+    addPictures(files, files.map((f) => f.name));
+  } else toast('Only pictures can be dropped here.');
+});
+
+// ---------------------------------------------------------------- copy and export
+
+// Must be called straight from the click or key press, so the clipboard accepts it.
+function copyPicture() {
+  finishText();
+  const p = page();
+  if (p) copyCanvas(flatten(p, ui.area), ui.area ? 'area' : 'page');
+}
+
+function copyCanvas(source, what) {
+  const blob = canvasBlob(source);
+  const refused = async (error) => {
+    try {
+      const picture = $('picture-img');
+      if (picture.src) URL.revokeObjectURL(picture.src);
+      picture.src = URL.createObjectURL(await blob);
+      $('picture-why').textContent = `The browser would not put the picture on the clipboard (${error.message}). Right-click it and choose "Copy image".`;
+      $('dlg-picture').showModal();
+    } catch (failure) {
+      toast(failure.message);
+    }
+  };
+  try {
+    navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]).then(() => toast(`Copied the ${what}.`), refused);
+  } catch (error) {
+    refused(error);
+  }
+}
+
+async function exportPicture() {
+  finishText();
+  const p = page();
+  if (!p) return;
+  const canvas = flatten(p, ui.area);
+  const name = `${p.name.replace(/[\\/:*?"<>|]+/g, '-').trim() || 'sketch'}.png`;
+  // A plain download: the desktop program turns it into a normal Save dialog.
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(await canvasBlob(canvas));
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+}
+
+$('btn-copy').addEventListener('click', copyPicture);
+$('btn-export').addEventListener('click', () => exportPicture().catch((error) => toast(error.message)));
+$('btn-picture-close').addEventListener('click', () => $('dlg-picture').close());
+
+// ---------------------------------------------------------------- send panel and your AI's question
+
+const send = { target: null, choice: null, picked: null, listeners: [], busy: false };
+
+// Sessions that can take this sketch, those waiting for it in particular first.
+const eligible = () => send.listeners.filter((l) => !l.sketch || l.sketch === doc.id)
+  .sort((a, b) => Number(b.sketch === doc.id) - Number(a.sketch === doc.id));
+
+function target() {
+  if (!eligible().length) return 'new';
+  return send.target || (doc.ask ? 'this' : 'new');
+}
+
+function refreshAsk() {
+  const ask = doc.ask;
+  $('ask').hidden = !ask;
+  $('ask-question').textContent = ask ? ask.question : '';
+  $('ask-choices').replaceChildren(...((ask && ask.choices) || []).map((choice) => {
+    const button = document.createElement('button');
+    button.textContent = choice;
+    button.setAttribute('aria-pressed', String(send.choice === choice));
+    button.addEventListener('click', () => {
+      send.choice = send.choice === choice ? null : choice;
+      for (const other of $('ask-choices').children) other.setAttribute('aria-pressed', String(other.textContent === send.choice));
+    });
+    return button;
+  }));
+}
+
+function refreshSend() {
+  const list = eligible();
+  const select = $('listeners');
+  const signature = JSON.stringify(list.map((l) => [l.id, l.label]));
+  // Rebuilt only when it changes, so polling does not close an open list.
+  if (select.dataset.signature !== signature) {
+    select.dataset.signature = signature;
+    select.replaceChildren(...list.map((l) => new Option(l.label || l.id, l.id)));
+  }
+  // The first one, unless the user chose another by hand.
+  const chosen = list.find((l) => l.id === send.picked) || list[0];
+  if (chosen && select.value !== chosen.id) select.value = chosen.id;
+  select.hidden = list.length < 2;
+  $('listener-info').textContent = list.length ? '' : 'No session is listening.';
+  for (const radio of document.querySelectorAll('input[name=target]')) {
+    radio.disabled = radio.value === 'this' && !list.length;
+    radio.checked = radio.value === target();
+  }
+  $('btn-new').disabled = $('btn-open').disabled = $('btn-load-newer').disabled = send.busy;
+  const asking = Boolean(doc.ask) && !doc.ask.answered;
+  const count = doc.pages.filter(isTicked).length;
+  const answerOnly = asking && !count; // a choice or the overall note, with no screenshot
+  $('btn-send').disabled = send.busy || !page();
+  $('btn-send').textContent = send.busy ? 'Sending' : asking ? 'Answer with this one' : 'Send this one';
+  $('btn-send-ticked').disabled = send.busy || (!count && !asking);
+  $('btn-send-ticked').textContent = answerOnly ? 'Send answer' : `${asking ? 'Answer with' : 'Send'} ticked (${count})`;
+}
+
+async function pollListeners() {
+  try {
+    send.listeners = (await api('/api/listeners', { signal: AbortSignal.timeout(2500) })).listeners;
+  } catch {
+    send.listeners = [];
+  }
+  refreshSend();
+  setTimeout(pollListeners, 3000);
+}
+
+// Marks a page wherever it is kept, so that undo cannot bring back an old mark.
+function markSent(id, marks) {
+  for (const pages of [doc.pages, ...undoStack.map((s) => s.pages), ...redoStack.map((s) => s.pages)]) {
+    const p = pages.find((x) => x.id === id);
+    if (p) Object.assign(p, marks);
+  }
+}
+
+// Sends the open page, or every ticked one.
+async function sendSketch(ticked) {
+  if (send.busy) return;
+  finishText();
+  const sketch = doc;
+  // What is on screen now, whatever is drawn, typed or switched while this runs.
+  const pages = copyPages(sketch.pages);
+  const chosen = pages.filter((p) => (ticked ? isTicked(p) : p.id === ui.pageId));
+  const notes = sketch.notes;
+  const choice = sketch.ask ? send.choice : null;
+  if (!chosen.length && !(sketch.ask && (choice || notes.trim()))) {
+    $('send-result').textContent = sketch.ask ? 'Choose an answer or write an overall note first.' : 'Add a picture first.';
+    return;
+  }
+  send.busy = true;
+  refreshSend();
+  $('send-result').textContent = 'Saving and sending';
+  $('paste-box').hidden = true;
+  try {
+    if (!sketch.id) markDirty();
+    await flush();
+    if (doc !== sketch) throw new Error('the sketch was closed before it could be sent.');
+    await uploadImages(sketch.id, pages);
+    await picturesReady(chosen);
+    const request = {
+      target: target(),
+      // The listening session acts on both targets, so it is named for both.
+      listener: (eligible().find((l) => l.id === $('listeners').value) || eligible()[0] || { id: null }).id,
+      choice,
+      notes,
+      pages: [],
+    };
+    // Taken now, when every picture has its saved name.
+    const prints = chosen.map(fingerprint);
+    for (const p of chosen) {
+      const base = baseLayer(p);
+      const original = base ? images.get(base.image).remote[sketch.id] : null;
+      const marked = isMarked(p);
+      const drawn = marked || !original ? await uploadBlob(sketch.id, await canvasBlob(flattenOnce(p))) : null;
+      request.pages.push({ id: p.id, name: p.name, note: p.note || '', marked, drawn, original, layers: p.layers.filter((l) => l.visible && l !== base).map((l) => l.name), pins: pinsOf(p) });
+    }
+    const answer = await sendJson(`/api/sketches/${sketch.id}/send`, 'POST', request);
+    const many = chosen.length ? `${chosen.length} screenshot${chosen.length === 1 ? '' : 's'}` : 'your answer with no screenshots';
+    if (answer.delivered) {
+      $('send-result').textContent = `Sent ${many} (number ${answer.send}). The listening session has it.`;
+    } else {
+      $('send-result').textContent = `Saved ${many} as send ${answer.send}. No session has read it yet: it is unread, not lost. Paste this line into a session with your AI:`;
+      $('paste-line').value = answer.paste;
+      $('paste-box').hidden = false;
+    }
+    // Sending an answer marks the question answered, which is a new revision. A revision from
+    // anywhere else is not adopted, or the next save would overwrite that work.
+    if (answer.answered_now) {
+      if (sketch.ask) sketch.ask.answered = true;
+      if (answer.revision === sketch.revision + 1) sketch.revision = answer.revision;
+    }
+    if (doc === sketch && chosen.length) {
+      chosen.forEach((p, i) => markSent(p.id, { tick: null, sent: { send: answer.send, print: prints[i] } }));
+      markDirty();
+    }
+  } catch (error) {
+    $('send-result').textContent = `Not sent: ${error.message}`;
+  } finally {
+    send.busy = false;
+    refreshPages(); // the sent marks, and the buttons
+  }
+}
+
+$('btn-send').addEventListener('click', () => sendSketch(false));
+$('btn-send-ticked').addEventListener('click', () => sendSketch(true));
+$('listeners').addEventListener('change', () => { send.picked = $('listeners').value; });
+for (const radio of document.querySelectorAll('input[name=target]')) {
+  radio.addEventListener('change', () => { send.target = radio.value; });
+}
+$('btn-paste-copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText($('paste-line').value);
+    toast('Line copied.');
+  } catch {
+    $('paste-line').select();
+    toast('Press Ctrl+C to copy the selected line.');
+  }
+});
+
+// ---------------------------------------------------------------- top bar, tools and keys
+
+for (const button of document.querySelectorAll('.tool')) {
+  button.addEventListener('click', () => setTool(button.dataset.tool));
+}
+$('btn-undo').addEventListener('click', undo);
+$('btn-redo').addEventListener('click', redo);
+
+// Widths and heights are compared in interface pixels, so the layout also changes when a
+// larger size leaves less room. style.css goes by these classes.
+let narrow = null; // below 900 wide: the panel lies over the canvas and starts closed
+let tiny = null; // below 600 wide: the review strip starts closed
+
+function applyScale() {
+  const fitted = clamp(Math.min(window.innerWidth / 1600, window.innerHeight / 900) ** 0.75, 1, 2.5);
+  uiScale = fitted * ui.uiSize / 100;
+  const root = document.documentElement;
+  root.style.fontSize = `${16 * uiScale}px`;
+  const width = window.innerWidth / uiScale;
+  root.classList.toggle('compact', width < 1050);
+  root.classList.toggle('narrow', width < 900);
+  root.classList.toggle('tiny', width < 600);
+  root.classList.toggle('short', window.innerHeight / uiScale < 720);
+  const changedLayout = narrow !== (width < 900);
+  narrow = width < 900;
+  if (changedLayout) resetPanel();
+  const small = width < 600;
+  if (tiny !== small) {
+    tiny = small;
+    setStrip(!tiny && readStored('stripOpen', false) === true);
+  }
+  placeEditor();
+  requestRender();
+  scheduleThumbs();
+}
+
+function setUiSize(value) {
+  ui.uiSize = value;
+  store('uiSize', value);
+  $('ui-size').value = String(value);
+  applyScale();
+}
+
+function stepUiSize(by) {
+  setUiSize(UI_SIZES[clamp(UI_SIZES.indexOf(ui.uiSize) + by, 0, UI_SIZES.length - 1)]);
+}
+
+$('ui-size').replaceChildren(...UI_SIZES.map((value) => new Option(`${value}%`, String(value))));
+$('ui-size').addEventListener('change', () => {
+  setUiSize(Number($('ui-size').value));
+  $('ui-size').blur();
+});
+
+function togglePanel(show) {
+  document.body.classList.toggle('no-panel', !show);
+  $('btn-panel').setAttribute('aria-expanded', String(show));
+  if (!narrow) store('panel', show); // the wide layout's choice is the one remembered
+  requestRender();
+}
+
+const resetPanel = () => togglePanel(!narrow && readStored('panel', true));
+
+$('btn-panel').addEventListener('click', () => togglePanel(document.body.classList.contains('no-panel')));
+$('btn-show-send').addEventListener('click', () => {
+  togglePanel(true);
+  $('panel').scrollTop = $('send-section').offsetTop;
+});
+
+// A mouse click leaves no button focused, so Space pans and Enter does not press it again.
+document.addEventListener('click', (event) => {
+  const button = event.target.closest('button');
+  if (button && event.detail > 0 && document.activeElement === button) button.blur();
+});
+
+document.addEventListener('keydown', (event) => {
+  const command = event.ctrlKey || event.metaKey;
+  const key = event.key.toLowerCase();
+  if (command && key === 's') {
+    event.preventDefault();
+    finishText();
+    if (!doc.id) markDirty();
+    flush().catch((error) => toast(error.message));
+    return;
+  }
+  // Interface size, in place of the browser's zoom. These work in text fields and dialogs too.
+  if (command && ['+', '=', '-', '_', '0'].includes(key)) {
+    event.preventDefault();
+    if (key === '0') setUiSize(100);
+    else stepUiSize(key === '-' || key === '_' ? -1 : 1);
+    return;
+  }
+  if (document.querySelector('dialog[open]') || isTextField(event.target)) return;
+  if (command) {
+    if (key === 'z') {
+      event.preventDefault();
+      (event.shiftKey ? redo : undo)();
+    } else if (key === 'y') {
+      event.preventDefault();
+      redo();
+    } else if (key === 'c' && String(window.getSelection()) === '') {
+      event.preventDefault();
+      finishText();
+      if (ui.area && page()) copyArea();
+      else copyPicture();
+    } else if (key === 'x') {
+      event.preventDefault();
+      cutArea();
+    } else if (key === 'a') {
+      event.preventDefault();
+      selectAll();
+    }
+    return;
+  }
+  if (event.altKey) return;
+  if (event.code === 'Space') {
+    if (event.target.closest('button, input[type=radio], input[type=checkbox]')) return;
+    event.preventDefault();
+    ui.space = true;
+    view.style.cursor = 'grab';
+    requestRender();
+  } else if (event.key === 'Escape') {
+    if (drag && drag.kind === 'draw' && drag.live.objects[0].type === 'pin') {
+      drag = null; // the pin being placed is dropped
+      requestRender();
+      return;
+    }
+    closePicker();
+    ui.area = null;
+    ui.selection = null;
+    refresh();
+  } else if (event.key === 'Delete' || event.key === 'Backspace') {
+    event.preventDefault();
+    if (selected()) deleteSelection();
+    else if (ui.area && !drag) clearArea();
+  } else if (event.key === 'PageUp' || event.key === 'PageDown') {
+    if (event.target.closest('select, input[type=range], [role=slider]')) return;
+    event.preventDefault();
+    const next = doc.pages[doc.pages.findIndex((p) => p.id === ui.pageId) + (event.key === 'PageUp' ? -1 : 1)];
+    if (next && !drag) showPage(next.id);
+  } else if (ARROWS[event.key]) {
+    if (event.target.closest('input, select') || drag || !selected()) return;
+    event.preventDefault();
+    const amount = event.shiftKey ? 10 : 1;
+    nudge(ARROWS[event.key][0] * amount, ARROWS[event.key][1] * amount);
+  } else if (key === '0') {
+    fit();
+    placeEditor();
+    requestRender();
+  } else if (key === 'x') {
+    swapColors();
+  } else if (key === '1') {
+    zoomTo(1);
+  } else if (TOOL_KEYS[key]) {
+    setTool(TOOL_KEYS[key]);
+  }
+});
+
+function releaseSpace() {
+  if (!ui.space) return;
+  ui.space = false;
+  setTool(ui.tool);
+}
+
+document.addEventListener('keyup', (event) => { if (event.code === 'Space') releaseSpace(); });
+window.addEventListener('blur', releaseSpace);
+
+// ---------------------------------------------------------------- start
+
+async function start() {
+  $('quick').replaceChildren(...QUICK_COLORS.map(swatch));
+  $('ui-size').value = String(ui.uiSize);
+  setStripHeight(Number(readStored('stripHeight', 11)) || 11);
+  applyScale();
+  setTool('pen');
+  new ResizeObserver(requestRender).observe(stage);
+  // Opening or resizing the strip and resizing the window all change the size of the row.
+  new ResizeObserver(() => {
+    revealCard();
+    scheduleThumbs();
+  }).observe($('pages'));
+  window.addEventListener('resize', applyScale);
+  showSaveState();
+  refreshSend();
+  pollListeners();
+  const id = new URLSearchParams(window.location.search).get('sketch');
+  if (!id) return;
+  try {
+    await loadSketch(id);
+  } catch (error) {
+    toast(`That sketch could not be opened: ${error.message}`);
+  }
+}
+
+start();

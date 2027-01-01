@@ -454,7 +454,7 @@ function pinsOf(p) {
     l.objects.forEach((o, i) => {
       if (o.type !== 'pin' || !pinShows(p, l.objects.slice(i + 1), o)) return;
       const tip = tipOf(o);
-      pins.push({ number: o.number, x: Math.round(o.x), y: Math.round(o.y), ...(tip && { x2: Math.round(tip.x), y2: Math.round(tip.y) }) });
+      pins.push({ number: o.number, x: Math.round(o.x), y: Math.round(o.y), ...(tip && { x2: Math.round(tip.x), y2: Math.round(tip.y) }), ...(o.text && { text: o.text }) });
     });
   }
   return pins.sort((a, b) => a.number - b.number);
@@ -549,6 +549,13 @@ function render() {
       vctx.fillRect(h.x - 4 * line, h.y - 4 * line, 8 * line, 8 * line);
       vctx.strokeRect(h.x - 4 * line, h.y - 4 * line, 8 * line, 8 * line);
     }
+  }
+  const marked = !found && ui.selection && findPin(ui.selection.id); // a number on a locked layer
+  if (marked && marked.layer.visible) {
+    const b = bounds(marked.object);
+    vctx.lineWidth = line;
+    vctx.strokeStyle = '#6ea8fe';
+    vctx.strokeRect(b.x, b.y, b.w, b.h);
   }
   if (ui.area) {
     const a = ui.area;
@@ -909,7 +916,9 @@ function liftAboveErasers(l, id) {
 
 // Eraser strokes stay where they are, so an object they have cut is turned into a picture of
 // what is left before it moves. Returns the object itself when nothing of it was erased.
+// A number with text is never turned into a picture, or its text would be lost.
 function baked(l, object) {
+  if (object.type === 'pin' && object.text) return object;
   const erasers = l.objects.slice(l.objects.findIndex((o) => o.id === object.id) + 1).filter((o) => o.type === 'erase');
   if (!erasers.length || (object.type === 'image' && !images.get(object.image).loaded)) return object;
   const b = bounds(object);
@@ -1411,6 +1420,7 @@ function endDrag(event) {
   if (!drag || (event && drag.id !== event.pointerId)) return;
   const done = drag;
   drag = null;
+  let placed = null; // a number just put down, whose text is asked for
   if (done.kind === 'lift' && (done.dx || done.dy)) {
     const l = page().layers.find((x) => x.id === done.live.layerId);
     const a = done.area;
@@ -1425,6 +1435,11 @@ function endDrag(event) {
     if (l && !tiny) {
       change(() => l.objects.push(settlePin(object)));
       if (object.color) remember(object.color);
+      if (object.type === 'pin' && event && event.type === 'pointerup') {
+        placed = object.id;
+        ui.selection = { layerId: l.id, id: object.id };
+        refresh();
+      }
     }
   } else if ((done.kind === 'move' || done.kind === 'resize') && done.changed) {
     if (done.kind === 'resize') replaceObject(done.layer, settlePin(done.layer.objects.find((o) => o.id === done.object.id)));
@@ -1433,6 +1448,7 @@ function endDrag(event) {
     changed();
   }
   requestRender();
+  if (placed) focusNumber(placed);
 }
 
 view.addEventListener('pointerup', endDrag);
@@ -2008,6 +2024,7 @@ function makeCard(id) {
     root: element('div', 'card'), tick: document.createElement('input'), open: element('button', 'card-open'),
     name: element('span', 'card-name'), signs: element('span', 'card-signs'), note: element('span', 'card-note'),
     shot: element('span', 'shot'), canvas: document.createElement('canvas'), drawn: null,
+    state: element('span', 'card-state'),
   };
   card.root.setAttribute('role', 'listitem');
   card.root.dataset.id = id;
@@ -2018,7 +2035,7 @@ function makeCard(id) {
   card.canvas.width = card.canvas.height = 0;
   card.canvas.setAttribute('aria-hidden', 'true');
   card.shot.append(card.canvas);
-  card.open.append(card.shot, title, card.note);
+  card.open.append(card.shot, title, card.note, card.state);
   card.root.append(card.tick, card.open);
   card.open.addEventListener('click', () => { if (id !== ui.pageId) showPage(id); });
   card.open.addEventListener('dblclick', renamePage);
@@ -2086,6 +2103,7 @@ function refreshPages() {
     if (unchangedSinceSent(p)) signs.push(sign('\u2713', `Sent as number ${p.sent.send}`));
     else if (p.sent) signs.push(sign('\u21bb', `Edited since send ${p.sent.send}`, 'edited'));
     card.signs.replaceChildren(...signs);
+    showCardState(card, p);
   });
   if (focused && document.activeElement !== focused && focused.isConnected) focused.focus({ preventScroll: true });
   if (moved || shownPage !== ui.pageId) {
@@ -2218,6 +2236,198 @@ sortable($('pages'), $('pages'), true, movePage);
 $('btn-page-add').addEventListener('click', addBlankPage);
 $('btn-page-rename').addEventListener('click', renamePage);
 $('btn-page-delete').addEventListener('click', deletePage);
+
+// ---------------------------------------------------------------- the numbers' text
+
+const numberRows = new Map(); // pin ID -> the elements of its row
+const pinSeen = new WeakMap(); // pin -> whether the eraser has left enough of it to list
+let markedRow = null;
+let openedForNumber = false; // the panel was opened to type in, and closes again after
+
+function findPin(id) {
+  const p = page();
+  for (const l of p ? p.layers : []) {
+    const object = l.objects.find((o) => o.id === id && o.type === 'pin');
+    if (object) return { layer: l, object };
+  }
+  return null;
+}
+
+// Working out what is erased draws the pin, so it is only done where an eraser or the edge of the
+// page could have taken it, and once for each state of that.
+function stillThere(p, l, i) {
+  const o = l.objects[i];
+  const later = l.objects.slice(i + 1).filter((x) => x.type === 'erase');
+  const r = o.size / 2;
+  if (!later.length && o.x >= r && o.y >= r && o.x <= p.width - r && o.y <= p.height - r) return true;
+  const key = `${p.width} ${p.height} ${later.map((x) => x.id).join()}`;
+  let seen = pinSeen.get(o);
+  if (!seen || seen.key !== key) {
+    seen = { key, shows: pinShows(p, later, o) };
+    pinSeen.set(o, seen);
+  }
+  return seen.shows;
+}
+
+// Every number of the page that is not erased, those on hidden layers too.
+function listedPins(p) {
+  const found = [];
+  for (const l of p ? p.layers : []) {
+    l.objects.forEach((o, i) => { if (o.type === 'pin' && stillThere(p, l, i)) found.push({ layer: l, object: o }); });
+  }
+  return found.sort((a, b) => a.object.number - b.object.number);
+}
+
+// Scrolls only the boxes around the element: the window itself must not move.
+function revealIn(el, box) {
+  const at = el.getBoundingClientRect();
+  const within = box.getBoundingClientRect();
+  if (at.top < within.top) box.scrollTop -= within.top - at.top;
+  else if (at.bottom > within.bottom) box.scrollTop += at.bottom - within.bottom;
+}
+
+function revealRow(row) {
+  revealIn(row.root, $('numbers'));
+  revealIn(row.root, $('panel'));
+}
+
+// Selects the number on the picture and brings it into view.
+function choosePin(id) {
+  finishText();
+  const found = findPin(id);
+  if (!found) return;
+  ui.selection = { layerId: found.layer.id, id };
+  const o = found.object;
+  const x = ui.panX + o.x * ui.zoom;
+  const y = ui.panY + o.y * ui.zoom;
+  const margin = px(24);
+  // A panel that lies over the canvas hides that side of it.
+  const covered = narrow && !document.body.classList.contains('no-panel') ? $('panel').offsetWidth : 0;
+  const width = Math.max(margin * 2, stage.clientWidth - covered);
+  if (x < margin || y < margin || x > width - margin || y > stage.clientHeight - margin) {
+    ui.panX = width / 2 - o.x * ui.zoom;
+    ui.panY = stage.clientHeight / 2 - o.y * ui.zoom;
+    ui.fitted = false;
+  }
+  refreshNumbers();
+  refreshStatus();
+  requestRender();
+}
+
+function focusNumber(id) {
+  const row = numberRows.get(id);
+  if (!row) return;
+  if (document.body.classList.contains('no-panel')) {
+    togglePanel(true);
+    openedForNumber = true;
+  }
+  row.input.focus({ preventScroll: true });
+  revealRow(row);
+}
+
+// Esc or Enter in a number's text: back to the canvas, with the tool as it was.
+function leaveNumber(input) {
+  input.blur();
+  if (openedForNumber) togglePanel(false);
+  openedForNumber = false;
+}
+
+function deletePin(id) {
+  const found = findPin(id);
+  if (!found || found.layer.locked) return;
+  const order = [...$('numbers').children].map((item) => item.dataset.id);
+  const next = order[order.indexOf(id) + 1] || order[order.indexOf(id) - 1];
+  change(() => { found.layer.objects = found.layer.objects.filter((o) => o.id !== id); });
+  if (ui.selection && ui.selection.id === id) ui.selection = null;
+  refresh();
+  const row = numberRows.get(next);
+  if (row) row.remove.focus();
+}
+
+function makeNumberRow(id) {
+  const row = {
+    root: document.createElement('li'), badge: element('button', 'badge'), input: document.createElement('input'),
+    remove: element('button', 'icon'), why: element('span', 'why'), typed: false,
+  };
+  row.root.dataset.id = id;
+  row.badge.type = row.remove.type = 'button';
+  row.input.type = 'text';
+  row.input.maxLength = 500;
+  row.input.autocomplete = 'off';
+  row.remove.textContent = '\u00d7';
+  row.root.append(row.badge, row.input, row.remove, row.why);
+  row.root.addEventListener('click', (event) => { if (!row.remove.contains(event.target)) choosePin(id); });
+  row.input.addEventListener('focus', () => {
+    row.typed = false;
+    choosePin(id);
+  });
+  row.input.addEventListener('blur', () => { row.typed = false; });
+  row.input.addEventListener('input', () => {
+    // A number's text is one line: tabs and other control characters, as pasted, become spaces.
+    const typed = row.input.value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ');
+    if (typed !== row.input.value) {
+      const { selectionStart, selectionEnd } = row.input;
+      row.input.value = typed;
+      row.input.setSelectionRange(selectionStart, selectionEnd);
+    }
+    const found = findPin(id);
+    if (!found || (found.object.text || '') === row.input.value) return;
+    // One undo step for each visit to the field.
+    if (!row.typed) pushHistory(snapshot());
+    row.typed = true;
+    const { text, ...rest } = found.object;
+    replaceObject(found.layer, row.input.value ? { ...rest, text: row.input.value } : rest);
+    changed();
+  });
+  row.input.addEventListener('keydown', (event) => {
+    if ((event.key !== 'Enter' && event.key !== 'Escape') || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    leaveNumber(row.input);
+  });
+  row.remove.addEventListener('click', () => deletePin(id));
+  numberRows.set(id, row);
+  return row;
+}
+
+function refreshNumbers() {
+  const p = page();
+  const pins = listedPins(p);
+  const list = $('numbers');
+  $('numbers-part').hidden = !pins.length;
+  $('numbers-title').textContent = p ? `Numbers on ${p.name}` : '';
+  const wanted = new Set(pins.map((pin) => pin.object.id));
+  for (const [id, row] of numberRows) {
+    if (wanted.has(id)) continue;
+    row.root.remove();
+    numberRows.delete(id);
+  }
+  let chosen = null;
+  pins.forEach(({ layer: l, object: o }, i) => {
+    const row = numberRows.get(o.id) || makeNumberRow(o.id);
+    // Moved only when out of place, so that the field being typed in keeps its focus.
+    if (list.children[i] !== row.root) list.insertBefore(row.root, list.children[i] || null);
+    const selectedHere = Boolean(ui.selection && ui.selection.id === o.id);
+    if (selectedHere) chosen = o.id;
+    row.root.classList.toggle('selected', selectedHere);
+    row.root.classList.toggle('unsent', !l.visible);
+    row.badge.textContent = String(o.number);
+    row.badge.style.background = o.color;
+    row.badge.style.color = pinContrast(o);
+    row.badge.setAttribute('aria-label', `Show number ${o.number} on the picture`);
+    row.input.setAttribute('aria-label', `Text for number ${o.number}`);
+    if (row.input.value !== (o.text || '')) row.input.value = o.text || '';
+    row.remove.disabled = l.locked;
+    row.remove.title = l.locked ? 'Its layer is locked' : `Delete number ${o.number}`;
+    row.remove.setAttribute('aria-label', `Delete number ${o.number}`);
+    row.why.textContent = !l.visible ? 'On a hidden layer: not sent' : l.locked ? 'On a locked layer' : '';
+    row.why.hidden = !row.why.textContent;
+  });
+  if (chosen !== markedRow) {
+    markedRow = chosen;
+    if (chosen) revealRow(numberRows.get(chosen));
+  }
+}
 
 // ---------------------------------------------------------------- layers panel
 
@@ -2355,6 +2565,7 @@ function refresh() {
   refreshPages();
   refreshCaptures();
   refreshLayers();
+  refreshNumbers();
   requestRender();
 }
 
@@ -2633,8 +2844,9 @@ function setDoc(next) {
   cards.clear();
   $('pages').replaceChildren();
   send.choice = null;
-  send.target = null;
   send.picked = null;
+  send.states = {};
+  send.last = null;
   $('banner').hidden = true;
   $('repaired').hidden = !doc.repaired;
   $('repaired-text').textContent = doc.repaired || '';
@@ -2648,6 +2860,7 @@ function setDoc(next) {
   showSaveState();
   refreshAsk();
   refreshSend();
+  pollClaude();
 }
 
 async function loadSketch(id) {
@@ -2884,6 +3097,7 @@ function showBridgeButtons() {
   $('btn-capture').hidden = $('btn-add-capture').hidden = !canCapture();
   $('btn-open').hidden = !(bridge() && bridge().open_sketch);
   refreshCaptures();
+  readClaude();
 }
 
 function showArea(shown) {
@@ -3168,15 +3382,54 @@ $('btn-picture-close').addEventListener('click', () => $('dlg-picture').close())
 
 // ---------------------------------------------------------------- send panel and your AI's question
 
-const send = { target: null, choice: null, picked: null, listeners: [], busy: false };
+// `picked` is a choice made by hand since this sketch was opened; it is also remembered for the next.
+const send = { choice: null, picked: null, listeners: [], claude: [], line: [], moved: {}, polled: false, states: {}, last: null, busy: false };
+// Claude sessions are listed and sent to only through the window, never by the page's server.
+const hasClaude = () => Boolean(bridge() && bridge().claude_poll);
+
+async function askClaude(name, ...args) {
+  const found = await bridge()[name](bridgeToken(), ...args);
+  if (found.error) throw new Error(found.error);
+  return found;
+}
 
 // Sessions that can take this sketch, those waiting for it in particular first.
 const eligible = () => send.listeners.filter((l) => !l.sketch || l.sketch === doc.id)
   .sort((a, b) => Number(b.sketch === doc.id) - Number(a.sketch === doc.id));
 
-function target() {
-  if (!eligible().length) return 'new';
-  return send.target || (doc.ask ? 'this' : 'new');
+function claudeLabel(c) {
+  const more = [c.folder !== c.name && c.folder, c.state].filter(Boolean).join(', ');
+  const label = more ? `${c.name} (${more})` : c.name;
+  return c.joined ? label : `${label}: joins after its next reply`;
+}
+
+// The "Send to" list, in order: sessions that wait for this very sketch, Claude sessions, other
+// sessions that run `wait`, and a new session.
+function sendOptions() {
+  const wait = (l) => ({ key: `wait:${l.id}`, name: l.label || l.id, label: `${l.label || l.id} (waiting)`, wait: l.id, asked: Boolean(doc.id) && l.sketch === doc.id });
+  const waits = eligible().map(wait);
+  return [
+    ...waits.filter((w) => w.asked),
+    ...send.claude.map((c) => ({ key: `claude:${c.id}`, name: c.name, label: claudeLabel(c), session: c.id, off: !c.joined })),
+    ...waits.filter((w) => !w.asked),
+    { key: 'new', name: 'New session', label: 'New session' },
+  ];
+}
+
+// Where a send goes now. A chosen session that is gone stays chosen, as `gone`: nothing else is
+// ever picked in its place.
+function chosenTo(options = sendOptions()) {
+  const waiting = options.find((o) => o.wait);
+  let want = send.picked || (options[0].asked && options[0]) || readStored('sendTo', null)
+    || (doc.ask && waiting) || { key: 'new' };
+  // After /clear the session has a new ID, and the choice goes with it.
+  let id = String(want.key).startsWith('claude:') ? want.key.slice(7) : '';
+  for (let step = 0; step < 100 && send.moved[id]; step += 1) id = send.moved[id];
+  if (id) want = { ...want, key: `claude:${id}` };
+  // A wait ends with each send, and the session starts the next under a new ID.
+  const found = options.find((o) => o.key === want.key)
+    || (String(want.key).startsWith('wait:') && options.find((o) => o.wait && o.name === want.name));
+  return found || { key: String(want.key), name: String(want.name), label: `${want.name} (closed)`, gone: true, off: true };
 }
 
 function refreshAsk() {
@@ -3195,43 +3448,222 @@ function refreshAsk() {
   }));
 }
 
-function refreshSend() {
-  const list = eligible();
-  const select = $('listeners');
-  const signature = JSON.stringify(list.map((l) => [l.id, l.label]));
-  // Rebuilt only when it changes, so polling does not close an open list.
+function refreshSendTo() {
+  const options = sendOptions();
+  const to = chosenTo(options);
+  if (to.gone) options.unshift(to);
+  const select = $('send-to');
+  const signature = JSON.stringify(options.map((o) => o.key));
+  // Rebuilt only when the sessions change, so polling does not close an open list.
   if (select.dataset.signature !== signature) {
     select.dataset.signature = signature;
-    select.replaceChildren(...list.map((l) => new Option(l.label || l.id, l.id)));
+    select.replaceChildren(...options.map((o) => new Option(o.label, o.key)));
   }
-  // The first one, unless the user chose another by hand.
-  const chosen = list.find((l) => l.id === send.picked) || list[0];
-  if (chosen && select.value !== chosen.id) select.value = chosen.id;
-  select.hidden = list.length < 2;
-  $('listener-info').textContent = list.length ? '' : 'No session is listening.';
-  for (const radio of document.querySelectorAll('input[name=target]')) {
-    radio.disabled = radio.value === 'this' && !list.length;
-    radio.checked = radio.value === target();
+  options.forEach((o, i) => {
+    const option = select.options[i];
+    if (option.textContent !== o.label) option.textContent = o.label;
+    option.disabled = Boolean(o.off);
+  });
+  if (select.value !== to.key) select.value = to.key;
+  let info = '';
+  if (to.gone) info = send.polled ? `${to.name} has closed. Choose where to send.` : 'Looking for sessions';
+  else if (to.off) info = 'This session joins after its next reply.';
+  else if (to.key === 'new' && !eligible().length) info = 'It is saved, and you get a line to paste into a new session.';
+  $('send-info').textContent = info;
+  return to;
+}
+
+// [by the button, under a screenshot and in the list of waiting sends]
+const STATES = {
+  waiting: ['Waiting for its turn', 'Waiting for its turn'],
+  sent: ['Sent', 'Sent'],
+  delivered: ['Delivered', 'Delivered'],
+  held: ['Waiting in Claude: type anything in that session and it will read it', 'Waiting in Claude'],
+  missed: ['Claude has not picked this up. Type anything in that session and it will arrive', 'Not delivered'],
+  old: ['It has waited a day, so it is not sent by itself. Press Send again or Cancel', 'Waiting for you'],
+  cancelled: ['Cancelled', 'Cancelled'],
+};
+const isClosed = (id) => send.polled && !send.claude.some((c) => c.id === id);
+
+// How the last send got on, by the button: the one just made, else that of the open page.
+function showSendState() {
+  if (send.last && send.last.plain) return;
+  const p = page();
+  const number = send.last ? send.last.number : p && p.sent && p.sent.send;
+  const state = send.states[number];
+  if (!state && !send.last) {
+    if ($('send-result').dataset.state) $('send-result').textContent = $('send-result').dataset.state = '';
+    return;
   }
+  const name = state && send.claude.find((c) => c.id === state.session);
+  const what = send.last ? `${send.last.many} (number ${number}) to ${send.last.name}` : `Send ${number}${name ? ` to ${name.name}` : ''}`;
+  const gone = state && !['delivered', 'cancelled'].includes(state.state) && isClosed(state.session);
+  const text = `${what}: ${gone ? 'That session has closed. It is kept in line in case it is opened again' : STATES[state ? state.state : 'waiting'][0]}.`;
+  if ($('send-result').textContent !== text) $('send-result').textContent = text;
+  $('send-result').dataset.state = text;
+  if (send.last) {
+    $('paste-line').value = send.last.paste;
+    $('paste-box').hidden = !gone;
+  }
+}
+
+const waitingRows = new Map(); // "sketch send" -> the elements of its row
+
+// Every send that is still in the line, of any sketch, each with a way to take it out.
+function showLine() {
+  const list = $('line');
+  $('line-part').hidden = !send.line.length;
+  const wanted = new Set(send.line.map((e) => `${e.sketch} ${e.send}`));
+  for (const [key, row] of waitingRows) {
+    if (wanted.has(key)) continue;
+    row.root.remove();
+    waitingRows.delete(key);
+  }
+  send.line.forEach((entry, i) => {
+    const key = `${entry.sketch} ${entry.send}`;
+    let row = waitingRows.get(key);
+    if (!row) {
+      row = { root: document.createElement('li'), text: element('span', ''), again: element('button', ''), cancel: element('button', '') };
+      row.again.type = row.cancel.type = 'button';
+      row.again.textContent = 'Send again';
+      row.cancel.textContent = 'Cancel';
+      row.root.append(row.text, row.again, row.cancel);
+      row.again.addEventListener('click', () => actOnSend('claude_send_again', entry.sketch, entry.send));
+      row.cancel.addEventListener('click', () => actOnSend('claude_cancel', entry.sketch, entry.send));
+      waitingRows.set(key, row);
+    }
+    if (list.children[i] !== row.root) list.insertBefore(row.root, list.children[i] || null);
+    const to = send.claude.find((c) => c.id === entry.session);
+    const where = to ? to.name : 'a closed session';
+    const note = entry.state === 'held' ? ' Cancel only stops following it: Claude keeps its copy.' : '';
+    const text = `Send ${entry.send} of ${entry.title} to ${where}: ${STATES[entry.state][0]}.${note}`;
+    if (row.text.textContent !== text) row.text.textContent = text;
+    row.again.hidden = entry.state !== 'old';
+    row.again.setAttribute('aria-label', `Send ${entry.send} of ${entry.title} again`);
+    row.cancel.setAttribute('aria-label', `Cancel send ${entry.send} of ${entry.title}`);
+  });
+}
+
+async function actOnSend(name, sketch, number) {
+  try {
+    await askClaude(name, sketch, number);
+  } catch (error) {
+    toast(error.message);
+  }
+  await pollClaude();
+}
+
+function showCardState(card, p) {
+  const state = p.sent && send.states[p.sent.send];
+  const text = state ? STATES[state.state][1] : '';
+  card.state.textContent = text;
+  card.state.classList.toggle('missed', Boolean(state) && ['missed', 'held', 'old'].includes(state.state));
+  card.state.title = state ? STATES[state.state][0] : '';
+}
+
+function refreshSend() {
+  const to = refreshSendTo();
   $('btn-new').disabled = $('btn-open').disabled = $('btn-load-newer').disabled = send.busy;
   const asking = Boolean(doc.ask) && !doc.ask.answered;
   const count = doc.pages.filter(isTicked).length;
   const answerOnly = asking && !count; // a choice or the overall note, with no screenshot
-  $('btn-send').disabled = send.busy || !page();
+  $('btn-send').disabled = send.busy || !page() || Boolean(to.off);
   $('btn-send').textContent = send.busy ? 'Sending' : asking ? 'Answer with this one' : 'Send this one';
-  $('btn-send-ticked').disabled = send.busy || (!count && !asking);
+  $('btn-send-ticked').disabled = send.busy || Boolean(to.off) || (!count && !asking);
   $('btn-send-ticked').textContent = answerOnly ? 'Send answer' : `${asking ? 'Answer with' : 'Send'} ticked (${count})`;
+  showSendState();
+  showLine();
+}
+
+// The open Claude sessions, and how far the sends to them got.
+async function pollClaude() {
+  if (!hasClaude()) return;
+  const target = doc;
+  let found;
+  try {
+    found = await askClaude('claude_poll', target.id && target.revision ? target.id : null);
+  } catch {
+    return; // the last known states stay
+  }
+  send.claude = found.sessions;
+  send.line = found.line;
+  send.moved = found.moved;
+  if (doc === target) send.states = found.sends;
+  for (const p of doc.pages) if (cards.has(p.id)) showCardState(cards.get(p.id), p);
+  refreshSend();
 }
 
 async function pollListeners() {
   try {
-    send.listeners = (await api('/api/listeners', { signal: AbortSignal.timeout(2500) })).listeners;
+    const found = await api('/api/listeners', { signal: AbortSignal.timeout(2500) });
+    send.listeners = found.listeners;
+    await pollClaude();
+    send.polled = true;
   } catch {
     send.listeners = [];
+    send.polled = false;
   }
   refreshSend();
-  setTimeout(pollListeners, 3000);
+  setTimeout(pollListeners, 2000);
 }
+
+// ---- connecting to Claude, which only the program's own window can do
+
+let claudeSettings = null; // {file, connected, addition, stamp, refused, warning}
+
+function showClaude() {
+  const button = $('btn-claude');
+  button.hidden = !claudeSettings || !(claudeSettings.offered || claudeSettings.connected);
+  button.textContent = claudeSettings && claudeSettings.connected ? 'Disconnect from Claude' : 'Connect to Claude';
+}
+
+async function readClaude() {
+  if (!(bridge() && bridge().claude_state)) return;
+  try {
+    const found = await bridge().claude_state(bridgeToken());
+    claudeSettings = found.error ? null : found;
+  } catch {
+    claudeSettings = null;
+  }
+  showClaude();
+}
+window.addEventListener('focus', readClaude);
+
+$('btn-claude').addEventListener('click', async () => {
+  await readClaude(); // as the file is now
+  const found = claudeSettings;
+  if (!found) return;
+  const title = found.connected ? 'Disconnect from Claude' : 'Connect to Claude';
+  $('claude-title').textContent = title;
+  $('claude-text').textContent = found.connected
+    ? `These entries are taken out of\n${found.file}\nEverything else in the file keeps its value and order. The waiting processes end.`
+    : `This is added to\n${found.file}\nEverything else in the file keeps its value and order, and a copy of the file is kept beside it the first time. Each open Claude session then runs one small waiting process.`;
+  $('claude-addition').textContent = found.addition;
+  $('claude-error').textContent = found.refused || found.warning || '';
+  $('btn-claude-do').textContent = found.connected ? 'Disconnect' : 'Connect';
+  $('btn-claude-do').disabled = Boolean(found.refused);
+  $('dlg-claude').showModal();
+  $('btn-claude-cancel').focus();
+});
+
+$('btn-claude-cancel').addEventListener('click', () => $('dlg-claude').close());
+
+$('btn-claude-do').addEventListener('click', async () => {
+  const connect = !claudeSettings.connected;
+  $('btn-claude-do').disabled = true;
+  try {
+    const found = await (connect
+      ? bridge().claude_connect(bridgeToken(), claudeSettings.stamp)
+      : bridge().claude_disconnect(bridgeToken()));
+    if (found.error) throw new Error(found.error);
+    claudeSettings = found;
+    showClaude();
+    $('dlg-claude').close();
+    toast(connect ? 'Connected. Open sessions join by themselves.' : 'Disconnected from Claude.');
+  } catch (error) {
+    $('claude-error').textContent = error.message;
+  }
+});
 
 // Marks a page wherever it is kept, so that undo cannot bring back an old mark.
 function markSent(id, marks) {
@@ -3245,6 +3677,9 @@ function markSent(id, marks) {
 async function sendSketch(ticked) {
   if (send.busy) return;
   finishText();
+  const to = chosenTo();
+  if (to.off) return;
+  const waiting = eligible()[0];
   const sketch = doc;
   // What is on screen now, whatever is drawn, typed or switched while this runs.
   const pages = copyPages(sketch.pages);
@@ -3256,6 +3691,7 @@ async function sendSketch(ticked) {
     return;
   }
   send.busy = true;
+  send.last = { plain: true }; // what is said about this send stays until the sketch is changed
   refreshSend();
   $('send-result').textContent = 'Saving and sending';
   $('paste-box').hidden = true;
@@ -3266,9 +3702,10 @@ async function sendSketch(ticked) {
     await uploadImages(sketch.id, pages);
     await picturesReady(chosen);
     const request = {
-      target: target(),
-      // The listening session acts on both targets, so it is named for both.
-      listener: (eligible().find((l) => l.id === $('listeners').value) || eligible()[0] || { id: null }).id,
+      target: to.key === 'new' ? 'new' : 'this',
+      // A session that waits passes a send for a new session on, as it does its own.
+      listener: to.wait || (to.key === 'new' && waiting ? waiting.id : null),
+      session: to.session || null,
       choice,
       notes,
       pages: [],
@@ -3282,9 +3719,13 @@ async function sendSketch(ticked) {
       const drawn = marked || !original ? await uploadBlob(sketch.id, await canvasBlob(flattenOnce(p))) : null;
       request.pages.push({ id: p.id, name: p.name, note: p.note || '', marked, drawn, original, layers: p.layers.filter((l) => l.visible && l !== base).map((l) => l.name), pins: pinsOf(p) });
     }
-    const answer = await sendJson(`/api/sketches/${sketch.id}/send`, 'POST', request);
+    const answer = request.session
+      ? await askClaude('claude_send', sketch.id, request)
+      : await sendJson(`/api/sketches/${sketch.id}/send`, 'POST', request);
     const many = chosen.length ? `${chosen.length} screenshot${chosen.length === 1 ? '' : 's'}` : 'your answer with no screenshots';
-    if (answer.delivered) {
+    if (answer.queued) {
+      send.last = { sketch: sketch.id, number: answer.send, many, name: to.name, paste: answer.paste };
+    } else if (answer.delivered) {
       $('send-result').textContent = `Sent ${many} (number ${answer.send}). The listening session has it.`;
     } else {
       $('send-result').textContent = `Saved ${many} as send ${answer.send}. No session has read it yet: it is unread, not lost. Paste this line into a session with your AI:`;
@@ -3301,24 +3742,41 @@ async function sendSketch(ticked) {
       chosen.forEach((p, i) => markSent(p.id, { tick: null, sent: { send: answer.send, print: prints[i] } }));
       if (!sketch.readonly) markDirty(); // sent marks alone are no reason to ask for a copy
     }
+    // After the open page, the next one that is still to be sent opens.
+    if (!ticked && doc === sketch && chosen.length && ui.pageId === chosen[0].id && !drag && !textEdit) {
+      const at = doc.pages.findIndex((p) => p.id === ui.pageId);
+      const next = doc.pages.slice(at + 1).find((p) => !unchangedSinceSent(p));
+      if (next) showPage(next.id);
+    }
   } catch (error) {
     $('send-result').textContent = `Not sent: ${error.message}`;
   } finally {
     send.busy = false;
     refreshPages(); // the sent marks, and the buttons
+    pollClaude();
   }
 }
 
 $('btn-send').addEventListener('click', () => sendSketch(false));
 $('btn-send-ticked').addEventListener('click', () => sendSketch(true));
-$('listeners').addEventListener('change', () => { send.picked = $('listeners').value; });
-for (const radio of document.querySelectorAll('input[name=target]')) {
-  radio.addEventListener('change', () => { send.target = radio.value; });
+$('send-to').addEventListener('change', () => {
+  const found = sendOptions().find((o) => o.key === $('send-to').value);
+  if (!found) return;
+  send.picked = { key: found.key, name: found.name };
+  store('sendTo', send.picked);
+  refreshSend();
+});
+// A line that is pasted by hand takes the send out of the line, so that it does not arrive twice.
+function lineTaken() {
+  const last = send.last;
+  if (last && last.sketch && hasClaude()) actOnSend('claude_cancel', last.sketch, last.number);
 }
+$('paste-line').addEventListener('copy', lineTaken);
 $('btn-paste-copy').addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText($('paste-line').value);
     toast('Line copied.');
+    lineTaken();
   } catch {
     $('paste-line').select();
     toast('Press Ctrl+C to copy the selected line.');

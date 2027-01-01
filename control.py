@@ -194,12 +194,14 @@ def program_processes() -> dict[int, str]:
 def in_use(sketches: store.Store) -> bool:
     """Whether shutdown would have something to close or end."""
     return bool(any(running(sketches, port) for port in sketches.app_ports())
-                or sketches.listeners() or program_processes())
+                or sketches.listeners() or program_processes()
+                or any(each["waiting"] for each in sketches.sessions().values()))
 
 
 def shutdown(sketches: store.Store, seconds: float = 10) -> str:
-    """Saves and closes every window, then ends every wait, so that the program's files are
-    free. Fails if a window cannot save, or if something still runs. Never kills anything."""
+    """Saves and closes every window, then ends every wait, those of Claude sessions too, so that
+    the program's files are free. No hook starts to wait for a while after. Fails if a window cannot
+    save, or if something still runs. Never kills anything."""
     for port in sketches.app_ports():
         if running(sketches, port):
             close_window(sketches, port)
@@ -207,12 +209,18 @@ def shutdown(sketches: store.Store, seconds: float = 10) -> str:
     waits = [(each["pid"], f"a session waiting as '{each['label']}' (process {each['pid']})",
               wait_for_exit(each["pid"]))
              for each in sketches.listeners() if each.get("pid") not in (None, os.getpid())]
+    waits += [(each["pid"], f"a Claude session's wait (process {each['pid']})", wait_for_exit(each["pid"]))
+              for each in sketches.sessions().values()
+              if each["waiting"] and type(each.get("pid")) is int and each["pid"] != os.getpid()]
+    sketches.close_to_hooks(True)
     sketches.remove_listeners()
+    sketches.remove_sessions()
     left = {pid: name for pid, name, ended in waits if not ended(max(0, deadline - time.monotonic()))}
     while (others := program_processes()) and time.monotonic() < deadline:
         time.sleep(0.2)
     left = {**others, **left}
     if left:
+        sketches.close_to_hooks(False)
         raise store.StoreError("Still running: " + ", ".join(left.values()) + ". Close it and try again.")
     return f"{store.NAME} is closed and nothing is waiting."
 

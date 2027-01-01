@@ -13,6 +13,7 @@ import io
 import json
 import os
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 import app
 import capture
+import claude
 import companion
 import control
 import server
@@ -49,8 +51,11 @@ class Base(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name).resolve()
-        # Store() with no folder, and anything that asks for it, stays in here too.
-        environment = unittest.mock.patch.dict(os.environ, ASC_HOME=str(self.folder / "home"))
+        # Store() with no folder, and anything that asks for it, stays in here too, and so does all
+        # that looks for Claude's settings.
+        environment = unittest.mock.patch.dict(os.environ, ASC_HOME=str(self.folder / "home"), PORT="8797",
+                                               CLAUDE_CONFIG_DIR=str(self.folder / "claude"),
+                                               CLAUDE_CODE_ENTRYPOINT="cli")
         environment.start()
         self.addCleanup(environment.stop)
         self.sketches = store.Store()
@@ -264,8 +269,9 @@ class ReviewTest(Base):
             {"number": 1, "x": 100, "y": 80, "x2": 300, "y2": 200}, {"number": 2, "x": 640, "y": 90}])
         self.sketches.send(sketch_id, body)
         folder = self.sketches.root / "Sent" / sketch_id / "1"
-        self.assertIn("Note:\n> see pins\nPicture size: 640x360\nPins:\n"
-                      "- 1: points to (300, 200), number at (100, 80)\n- 2: at (640, 90)\nDrawn: ",
+        self.assertIn("Picture size: 640x360\nNumbers:\n"
+                      "- 1: (no text) points to (300, 200), number at (100, 80)\n- 2: (no text) at (640, 90)\n"
+                      "Note:\n> see pins\nDrawn: ",
                       (folder / "brief.md").read_text(encoding="utf-8"))
         for without in (send_body(image), body):
             without["pages"][0]["pins"] = []
@@ -1917,6 +1923,907 @@ class OwnRequestTest(FileBase):
         sent = (stranger.sends(sketch_id)[-1][1] / "brief.md").read_text(encoding="utf-8")
         self.assertIn("This request came with the file. It asked for this capture:\n> the menu", sent)
         self.assertNotRegex(sent, "(?i)your")
+
+
+
+class NumberTextTest(Base):
+    def brief_of(self, pins: list) -> str:
+        sketch_id, image = self.new_sketch()
+        body = send_body(image)
+        body["pages"][0]["pins"] = pins
+        self.sketches.send(sketch_id, body)
+        _, folder, sent = self.sketches.sends(sketch_id)[-1]
+        self.assertEqual(sent["pages"][0]["pins"], pins)
+        return self.sketches.brief(folder)
+
+    def test_each_number_is_one_line_above_the_note(self) -> None:
+        brief = self.brief_of([{"number": 1, "x": 1, "y": 2, "text": "plain."},
+                               {"number": 2, "x": 100, "y": 80, "x2": 300, "y2": 200, "text": "label these bars"},
+                               {"number": 3, "x": 640, "y": 90}])
+        self.assertIn("Picture size: 640x360\nNumbers:\n- 1: plain. At (1, 2)\n"
+                      "- 2: label these bars. Points to (300, 200), number at (100, 80)\n"
+                      "- 3: (no text) at (640, 90)\nNo note\n", brief)
+
+    def test_a_text_cannot_pose_as_a_heading_or_a_row(self) -> None:
+        text = "a\n## 2 of 2: x\r- 9: y\u2028# Title\x0cDrawn: C:\\x\u2029Note:"
+        brief = self.brief_of([{"number": 1, "x": 1, "y": 2, "text": text}])
+        row = next(line for line in brief.split("\n") if line.startswith("- 1:"))
+        self.assertTrue(row.endswith("At (1, 2)"), row)
+        for line in brief.splitlines():
+            self.assertFalse(line.startswith(("## 2", "- 9", "# Title", "Drawn: C:\\x")), line)
+
+    def test_limits(self) -> None:
+        pin = {"number": 1, "x": 1, "y": 2}
+        store.check_pins([{**pin, "text": "x" * 500}])
+        for bad in ("x" * 501, 3, None, ["a"]):
+            with self.assertRaises(store.StoreError):
+                store.check_pins([{**pin, "text": bad}])
+
+    def test_a_file_of_2_0_opens_unchanged_and_texts_are_kept_to_one_line(self) -> None:
+        sketch_id, _ = self.new_sketch()
+        made = self.sketches.load(sketch_id)
+        pin = {"id": "o1", "type": "pin", "color": "#ff0000", "size": 30, "x": 5, "y": 5, "number": 1}
+        made["pages"][0]["layers"][1]["objects"] = [pin]
+        self.sketches.save(sketch_id, made)
+        loaded = self.sketches.load(sketch_id)
+        self.assertEqual((loaded["pages"][0]["layers"][1]["objects"], loaded["repaired"]), ([pin], None))
+        for text, kept in (("  two  spaces ", "  two  spaces "), ("a\nb", "a b"), (5, None), ("x" * 600, "x" * 500)):
+            loaded["pages"][0]["layers"][1]["objects"] = [{**pin, "text": text}]
+            self.sketches.save(sketch_id, loaded)
+            loaded = self.sketches.load(sketch_id)
+            self.assertEqual(loaded["pages"][0]["layers"][1]["objects"][0].get("text"), kept)
+
+
+OTHER_HOOKS = {"model": "x", "permissions": {"allow": ["Bash(ls:*)"]},
+               "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}],
+                         "PreToolUse": [{"matcher": "Bash", "hooks": []}]},
+               "env": {"A": "\u00e9", "B": "1"}, "last": 1.5}
+
+
+def offer_connect(test: unittest.TestCase) -> None:
+    patch = unittest.mock.patch.object(claude, "offered", lambda: True)
+    patch.start()
+    test.addCleanup(patch.stop)
+
+
+class SettingsTest(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        offer_connect(self)
+        self.file = claude.config_dir() / "settings.json"
+        self.file.parent.mkdir()
+        self.assertTrue(self.file.is_relative_to(self.folder))
+
+    def put(self, data: bytes) -> None:
+        self.file.write_bytes(data)
+
+    def data(self) -> dict:
+        return json.loads(self.file.read_bytes().decode("utf-8-sig"))
+
+    def refused(self, why: str) -> None:
+        before = self.file.read_bytes()
+        with self.assertRaisesRegex(store.StoreError, why):
+            claude.change_settings(True)
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertFalse(claude.connected())
+        self.assertEqual(list(self.file.parent.glob("*" + claude.BACKUP)), [])
+
+    def test_connect_twice_and_disconnect_keep_everything_else(self) -> None:
+        original = json.dumps(OTHER_HOOKS, indent=2, ensure_ascii=False).encode()
+        self.put(original)
+        state = claude.settings_state()
+        self.assertEqual((state["connected"], state["refused"]), (False, None))
+        self.assertIn("asyncRewake", state["addition"])
+        self.assertEqual(self.file.read_bytes(), original)  # looking changes nothing
+        self.assertTrue(claude.change_settings(True, state["stamp"]))
+        self.assertTrue(claude.connected())
+        made = self.data()
+        self.assertEqual(list(made), list(OTHER_HOOKS))
+        self.assertEqual(list(made["hooks"]), ["Stop", "PreToolUse", "SessionStart", "SessionEnd"])
+        self.assertEqual(made["hooks"]["Stop"][0], OTHER_HOOKS["hooks"]["Stop"][0])
+        ours = made["hooks"]["Stop"][1]["hooks"][0]
+        self.assertEqual((ours["asyncRewake"], ours["args"][-1], ours["timeout"]), (True, "claude-hook", claude.HOOK_SECONDS))
+        self.assertEqual(made["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"], 10)
+        once = self.file.read_bytes()
+        self.assertFalse(claude.change_settings(True))
+        self.assertEqual(self.file.read_bytes(), once)
+        backup = self.file.with_name("settings.json" + claude.BACKUP)
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertTrue(claude.change_settings(False))
+        self.assertEqual(self.file.read_bytes(), original)
+        self.assertEqual(backup.read_bytes(), original)  # only the first time
+
+    def test_bom_line_ends_and_indent_stay(self) -> None:
+        original = b'\xef\xbb\xbf{\r\n\t"a": "\xc3\xa9"\r\n}\r\n'
+        self.put(original)
+        claude.change_settings(True)
+        made = self.file.read_bytes()
+        self.assertTrue(made.startswith(b'\xef\xbb\xbf{\r\n\t"a": "\xc3\xa9",\r\n\t"hooks"'), made)
+        self.assertNotIn(b"\n", made.replace(b"\r\n", b""))
+        claude.change_settings(False)
+        self.assertEqual(self.file.read_bytes(), original)
+
+    def test_no_file(self) -> None:
+        self.assertEqual(claude.settings_state()["stamp"], "none")
+        self.assertTrue(claude.change_settings(True, "none"))
+        self.assertTrue(claude.connected())
+        claude.change_settings(False)
+        self.assertEqual(self.data(), {})
+
+    def test_what_is_not_plain_json_is_not_changed(self) -> None:
+        for bad in (b'{\n  // mine\n  "a": 1\n}', b'{"a": 1,}', b'{"a": 1, "a": 2}', b'[]', b'{"hooks": []}',
+                    b'{"hooks": {"Stop": {}}}', b'{"a": NaN}', b'\xff\xfe{}'):
+            self.put(bad)
+            self.refused("so it was not changed")
+            self.assertIsNotNone(claude.settings_state()["refused"])
+            self.assertFalse(claude.change_settings(False))  # nothing of ours can be in it
+
+    def test_read_only(self) -> None:
+        self.put(b"{}")
+        os.chmod(self.file, stat.S_IREAD)
+        self.addCleanup(os.chmod, self.file, stat.S_IWRITE)
+        self.assertIn("cannot be changed", claude.settings_state()["refused"])
+        self.refused("cannot be written")
+
+    def test_link(self) -> None:
+        self.put(b"{}")
+        with unittest.mock.patch.object(store, "is_link", lambda path: path == self.file):
+            self.refused("is a link")
+
+    def test_changed_meanwhile(self) -> None:
+        self.put(b"{}")
+        stamp = claude.settings_state()["stamp"]
+        self.put(b'{"a": 1}')
+        with self.assertRaisesRegex(store.StoreError, "changed since"):
+            claude.change_settings(True, stamp)
+        written = claude._written
+
+        def meanwhile(data, raw):
+            self.put(b'{"a": 2}')  # someone else, between our reading and writing
+            return written(data, raw)
+
+        with unittest.mock.patch.object(claude, "_written", meanwhile):
+            with self.assertRaisesRegex(store.StoreError, "meanwhile"):
+                claude.change_settings(True)
+        self.assertEqual(self.data(), {"a": 2})
+
+    def test_an_update_that_moved_the_program(self) -> None:
+        cli = str(self.folder / "old place \u00e9" / claude.CLI)
+        with unittest.mock.patch.object(store, "FROZEN", True), \
+                unittest.mock.patch.object(sys, "executable", cli):
+            self.put(json.dumps(OTHER_HOOKS).encode())
+            claude.change_settings(True)
+            self.assertEqual(self.data()["hooks"]["Stop"][1]["hooks"][0], claude._entry("Stop"))
+        moved = str(self.folder / "new place" / "ai-screenshot-companion-cli.exe")
+        with unittest.mock.patch.object(store, "FROZEN", True), \
+                unittest.mock.patch.object(sys, "executable", moved):
+            self.assertFalse(claude.connected())
+            with unittest.mock.patch.object(store, "TEST", True):  # the test variant leaves it alone
+                self.assertFalse(claude.change_settings(False))
+            claude.change_settings(True)  # corrected where it is
+            stop = self.data()["hooks"]["Stop"]
+            self.assertEqual((len(stop), stop[1]["hooks"][0]["command"]), (2, moved))
+        with unittest.mock.patch.object(store, "FROZEN", True), \
+                unittest.mock.patch.object(sys, "executable", cli):
+            run_command(self.sketches, "disconnect")
+        self.assertEqual(self.data(), OTHER_HOOKS)
+
+    def test_from_source_connect_is_not_offered(self) -> None:
+        claude.config_dir().mkdir(exist_ok=True)
+        with unittest.mock.patch.object(claude, "offered", lambda: store.FROZEN):
+            self.assertFalse(claude.settings_state()["offered"])
+            with self.assertRaisesRegex(store.StoreError, "installed program"):
+                claude.change_settings(True)
+        self.assertFalse(self.file.exists())
+
+    def test_entries_of_an_early_build_are_ours(self) -> None:
+        claude.change_settings(True)
+        made = self.data()
+        for groups in made["hooks"].values():
+            groups[0]["hooks"][0]["args"].remove("--version")
+        self.put(json.dumps(made).encode())
+        self.assertFalse(claude.connected())
+        claude.change_settings(False)
+        self.assertEqual(self.data(), {})
+
+    def test_disconnect_clears_the_line_also_if_the_file_cannot_be_changed(self) -> None:
+        sketch_id, image = self.new_sketch()
+        for settings in (b"{}", b'{"claude-hook": 1,}'):
+            self.put(settings)
+            self.sketches.send(sketch_id, {**send_body(image), "target": "this", "session": "s-1"})
+            self.assertEqual(len(self.sketches.line()), 1)
+            with contextlib.suppress(store.StoreError):
+                claude.disconnect(self.sketches)
+            self.assertEqual(self.sketches.line(), [])
+        states = {number: each["state"] for number, each in self.sketches.delivery(sketch_id).items()}
+        self.assertEqual(states, {"1": "cancelled", "2": "cancelled"})
+
+    def test_no_route_and_no_command_connects(self) -> None:
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            companion.parse(["connect"])
+        for each in ("server.py", "companion.py", "control.py"):
+            self.assertNotIn("change_settings", (store.SOURCE / each).read_text(encoding="utf-8"), each)
+
+
+class BridgeConnectTest(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        offer_connect(self)
+
+    def test_only_the_programs_own_page_connects(self) -> None:
+        window = CaptureTest.bridge(self, "http://localhost:1/")
+        claude.config_dir().mkdir()
+        shown = window.claude_state("t")
+        self.assertEqual((shown["connected"], shown["refused"]), (False, None))
+        self.assertIn("own page", window.claude_connect("other", shown["stamp"])["error"])
+        self.assertIn("changed since", window.claude_connect("t", "stale")["error"])
+        self.assertFalse(claude.connected())
+        self.assertTrue(window.claude_connect("t", shown["stamp"])["connected"])
+        self.assertFalse(window.claude_disconnect("t")["connected"])
+
+
+def wake_row(ref: str, limit: bool = False, operation: str = "enqueue") -> dict:
+    summary = "Stop hook feedback" + (" (started no turn: hook wake limit reached)" if limit else "")
+    return {"type": "queue-operation", "operation": operation, "content":
+            f"<task-notification>\n<summary>{summary}</summary>\nReference {ref}.</task-notification>"}
+
+
+def user_row(ref: str) -> dict:
+    return {"type": "user", "message": {"role": "user", "content": f"Reference {ref}."}}
+
+
+def prompt_rows(ref: str) -> list[dict]:
+    """A kept message that comes along with the person's next prompt."""
+    return [{"type": "queue-operation", "operation": "remove"},
+            {"type": "attachment", "attachment": {"type": "queued_command", "prompt": f"Reference {ref}."}}]
+
+
+class SessionBase(Base):
+    SESSION = "0b6f3c1e-1111-2222-3333-444455556666"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.transcript = self.folder / "transcript.jsonl"
+        self.transcript.write_bytes(b'{"earlier": true}\n')
+        (claude.config_dir() / "sessions").mkdir(parents=True)
+        self.sketch_id, self.image = self.new_sketch()
+
+    def sessions_file(self, pid: int, session: str | None = None, **more) -> None:
+        info = {"pid": pid, "sessionId": session or self.SESSION, "kind": "interactive", **more}
+        (claude.config_dir() / "sessions" / f"{pid}.json").write_text(json.dumps(info), encoding="utf-8")
+
+    def register(self, token: str = "t1", session: str | None = None) -> None:
+        self.sketches.register_session(session or self.SESSION, {
+            "session": session or self.SESSION, "cwd": str(self.folder / "proj \u00e9"),
+            "transcript": str(self.transcript), "claude": os.getpid(),
+            "born": store.process_born(os.getpid()), "waiter": token, "pid": os.getpid()})
+
+    def send(self, note: str = "", session: str | None = None) -> dict:
+        body = send_body(self.image)
+        body.update(target="this", session=session or self.SESSION, notes=note)
+        return self.sketches.send(self.sketch_id, body)
+
+    def take(self, token: str = "t1", busy: bool = False, armed: float = 0) -> dict | None:
+        return self.sketches.take(self.SESSION, token, armed, busy)
+
+    def rows(self, *rows: object) -> None:
+        """Rows as Claude writes them to a transcript."""
+        with open(self.transcript, "ab") as file:
+            for row in rows:
+                file.write((row if isinstance(row, bytes) else json.dumps(row).encode()) + b"\n")
+
+    def arrives(self, ref: str) -> None:
+        self.rows(user_row(ref))
+
+    def state(self, number: int = 1) -> str | None:
+        self.sketches.settle()
+        return self.sketches.delivery(self.sketch_id).get(str(number), {}).get("state")
+
+    def age(self, **changes) -> None:
+        """Sets fields of the entries in the line, in place of waiting."""
+        for path, entry in self.sketches.line():
+            path.write_text(json.dumps({**entry, **changes}))
+
+
+class DeliveryTest(SessionBase):
+    def test_delivered_only_with_proof(self) -> None:
+        self.register()
+        answer = self.send("look")
+        self.assertEqual((answer["queued"], answer["delivered"]), (True, False))
+        self.assertEqual(self.state(), "waiting")
+        self.assertIsNone(self.take(busy=True))
+        entry = self.take()
+        self.assertEqual((entry["state"], self.state()), ("taken", "sent"))
+        self.assertIsNone(self.take())  # by one waiter, once
+        self.assertTrue(self.sketches.summaries()[0]["unread"])
+        self.arrives(entry["ref"])
+        self.assertEqual(self.state(), "delivered")
+        self.assertEqual(self.sketches.line(), [])
+        self.assertFalse(self.sketches.summaries()[0]["unread"])
+
+    def test_a_reference_from_before_the_take_is_no_proof(self) -> None:
+        self.register()
+        self.send()
+        ref = self.sketches.line()[0][1]["ref"]
+        self.arrives(ref)
+        self.take()
+        self.assertEqual(self.state(), "sent")
+
+    def test_not_received_goes_back_in_the_line(self) -> None:
+        self.register()
+        self.send()
+        first = self.take()
+        self.age(taken=time.time() - store.RECEIVE_SECONDS - 1)
+        self.assertEqual(self.state(), "missed")
+        self.assertIsNone(self.take(armed=time.time()))  # a new waiter looks for proof first
+        again = self.take()
+        self.assertEqual((again["ref"], again["tries"]), (first["ref"], 2))
+        self.age(taken=time.time() - store.RECEIVE_SECONDS - 1)
+        self.arrives(first["ref"])  # late proof of one back in the line: not delivered again
+        self.assertIsNone(self.take())
+        self.assertEqual(self.state(), "delivered")
+
+    def test_it_does_not_wake_a_session_for_ever(self) -> None:
+        self.register()
+        self.send()
+        for tries, ago in ((store.SOON_TRIES, store.RECEIVE_SECONDS), (store.MOST_TRIES, store.LATER_SECONDS)):
+            self.age(state="waiting", tries=tries, taken=time.time() - ago - 1)
+            self.assertEqual(self.take() is None, True, tries)
+        self.assertEqual(len(self.sketches.line()), 1)  # kept all the same
+        self.age(tries=store.SOON_TRIES, taken=time.time() - store.LATER_SECONDS - 1)
+        self.assertIsNotNone(self.take())
+
+    def test_in_order_one_at_a_time(self) -> None:
+        self.register()
+        self.send("first")
+        self.send("second")
+        entry = self.take()
+        self.assertEqual(entry["send"], 1)
+        self.assertIsNone(self.take())
+        self.assertEqual((self.state(1), self.state(2)), ("sent", "waiting"))
+        self.age(state="waiting", taken=0)  # the first is back: still before the second
+        for path, each in self.sketches.line():
+            if each["send"] == 2:
+                path.write_text(json.dumps({**each, "tries": 0}))
+        self.assertEqual(self.take()["send"], 1)
+        self.arrives(entry["ref"])
+        self.assertEqual(self.take()["send"], 2)
+
+    def test_only_the_newest_waiter_takes(self) -> None:
+        self.register("t1")
+        self.send()
+        self.register("t2")
+        self.assertFalse(self.sketches.keep_session(self.SESSION, "t1"))
+        self.assertIsNone(self.take("t1"))
+        self.assertEqual(self.take("t2")["send"], 1)
+
+    def test_two_takers_at_once(self) -> None:
+        self.register()
+        for _ in range(5):
+            self.send()
+            found, go = [], threading.Barrier(4)
+
+            def taker() -> None:
+                other = store.Store()
+                go.wait()
+                found.append(other.take(self.SESSION, "t1", 0))
+
+            threads = [threading.Thread(target=taker) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
+            self.assertEqual(sum(entry is not None for entry in found), 1, found)
+            self.arrives(next(entry["ref"] for entry in found if entry))
+            self.sketches.settle()
+
+    def test_a_crash_at_each_step(self) -> None:
+        self.register()
+        # Before the line has it: the send is not accepted, and its files are kept.
+        with unittest.mock.patch.object(store.Store, "queue", side_effect=Cut), self.assertRaises(Cut):
+            self.send()
+        self.assertEqual(self.sketches.line(), [])
+        self.send()
+        # Before it is marked taken.
+        write = store._write
+
+        def cut(path, data):
+            if path.parent.name == store.LINE:
+                raise Cut
+            write(path, data)
+
+        with unittest.mock.patch.object(store, "_write", cut), self.assertRaises(Cut):
+            self.take()
+        self.assertEqual((self.sketches.line()[0][1]["state"], self.state(2)), ("waiting", "waiting"))
+        self.assertEqual(list((self.sketches.root / store.LINE).glob(".*.tmp")), [])
+        # Taken, and gone before it was printed: back in the line.
+        entry = self.take()
+        self.age(taken=0)
+        self.assertEqual(self.state(2), "missed")
+        # Proof found, and gone before the entry was removed.
+        entry = self.take()
+        self.arrives(entry["ref"])
+        with unittest.mock.patch.object(Path, "unlink", side_effect=Cut), self.assertRaises(Cut):
+            self.sketches.settle()
+        self.assertEqual(len(self.sketches.line()), 1)
+        self.assertEqual((self.state(2), self.sketches.line()), ("delivered", []))
+
+    def test_proof_in_a_large_transcript(self) -> None:
+        self.register()
+        self.send()
+        self.rows(b"x" * (3 * 1024 * 1024))
+        entry = self.take()
+        start = entry["scanned"]
+        row = json.dumps(user_row(entry["ref"])).encode()
+        self.rows(*[b"y" * (1024 * 1024)] * 3)
+        with open(self.transcript, "ab") as file:
+            file.write(row[:-9])
+        self.assertEqual(self.state(), "sent")
+        scanned = self.sketches.line()[0][1]["scanned"]
+        self.assertEqual(scanned, self.transcript.stat().st_size - len(row[:-9]))  # the whole rows
+        self.assertGreater(scanned, start)
+        with open(self.transcript, "ab") as file:  # the rest of it, written later
+            file.write(row[-9:] + b"\n")
+        self.assertEqual(self.state(), "delivered")
+        self.assertTrue(store._find_in(str(self.transcript), entry["ref"], 10**9)[0])  # shrunk: all
+
+    def test_stalled_when_nothing_waits_for_it(self) -> None:
+        self.send()
+        self.assertEqual(self.sketches.delivery(self.sketch_id, {self.SESSION})["1"]["state"], "waiting")
+        self.age(queued=time.time_ns() - 40_000_000_000)
+        self.assertEqual(self.sketches.delivery(self.sketch_id, {self.SESSION})["1"]["state"], "missed")
+        self.assertEqual(self.sketches.delivery(self.sketch_id)["1"]["state"], "waiting")
+
+    def test_message(self) -> None:
+        self.register()
+        self.send("short")
+        folder = self.sketches.send_folder(self.sketches.line()[0][1])
+        text = claude.message(folder, "ASC-1")
+        self.assertTrue(text.startswith("This is not an error: the person pressed Send"))
+        for part in ("ASC-1", "> short", str(folder / "shop-drawn.png"), "already handled"):
+            self.assertIn(part, text)
+        self.send("long " * 2000)
+        folder = self.sketches.sends(self.sketch_id)[-1][1]
+        text = claude.message(folder, "ASC-2")
+        self.assertLess(len(text), 1000)
+        self.assertIn(str(folder / "brief.md"), text)
+        self.assertNotIn("long long", text)
+
+    def test_claude_keeping_it_is_not_delivery(self) -> None:
+        self.register()
+        self.send()
+        ref = self.take()["ref"]
+        self.rows(wake_row(ref))
+        self.assertEqual(self.state(), "sent")
+        self.age(taken=time.time() - store.RECEIVE_SECONDS - 1)
+        self.assertEqual(self.state(), "held")  # and it is not sent again
+        self.assertIsNone(self.take())
+        self.assertEqual((self.sketches.line()[0][1]["state"], self.sketches.line()[0][1]["tries"]), ("taken", 1))
+        self.rows(*prompt_rows(ref))
+        self.assertEqual(self.state(), "delivered")
+
+    def test_eleven_wait_at_the_limit_and_twelve_behind_it(self) -> None:
+        self.register()
+        for _ in range(12):
+            self.send()
+        order = []
+        for number in range(1, 11):
+            entry = self.take()
+            order.append(entry["send"])
+            self.rows(wake_row(entry["ref"]), user_row(entry["ref"]))
+        eleven = self.take()
+        order.append(eleven["send"])
+        self.rows(wake_row(eleven["ref"], limit=True))
+        self.assertEqual((self.state(10), self.state(11), self.state(12)), ("delivered", "held", "waiting"))
+        self.assertIsNone(self.take())
+        idle = self.sketches.delivery(self.sketch_id, {self.SESSION})
+        self.assertEqual(idle["12"]["state"], "waiting")  # behind 11, not lost to it
+        self.rows({"type": "user", "message": {"content": "hello"}}, *prompt_rows(eleven["ref"]))
+        twelve = self.take()
+        order.append(twelve["send"])
+        self.rows(wake_row(twelve["ref"]), user_row(twelve["ref"]))
+        self.assertEqual((self.state(11), self.state(12), self.sketches.line()), ("delivered", "delivered", []))
+        self.assertEqual(order, list(range(1, 13)))
+
+    def test_a_row_that_cannot_be_read_proves_nothing(self) -> None:
+        self.register()
+        self.send()
+        ref = self.take()["ref"]
+        self.rows(b"not json " + ref.encode(), {"text": ref}, {"type": 5, "text": ref}, [ref], b"\xff" + ref.encode())
+        with open(self.transcript, "ab") as file:
+            file.write(json.dumps(user_row(ref)).encode())  # not finished
+        self.assertEqual(self.state(), "sent")
+        self.age(taken=time.time() - store.RECEIVE_SECONDS - 1)
+        self.assertEqual(self.state(), "missed")
+        with open(self.transcript, "ab") as file:
+            file.write(b"\n")
+        self.assertEqual(self.state(), "delivered")
+
+    def test_what_claude_holds_is_lost_with_its_process(self) -> None:
+        self.register()
+        self.send()
+        ref = self.take()["ref"]
+        self.rows(wake_row(ref, limit=True))
+        self.assertEqual(self.state(), "held")
+        self.age(born=1.0)  # the process that held it is gone
+        self.assertEqual(self.state(), "missed")
+
+    def test_cancel(self) -> None:
+        self.register()
+        self.send()
+        self.send()
+        self.sketches.cancel(self.sketch_id, 1)
+        self.assertEqual((self.state(1), self.state(2)), ("cancelled", "waiting"))
+        self.assertEqual([each["send"] for each in self.sketches.waiting_sends()], [2])
+        self.assertEqual(self.take()["send"], 2)
+        self.sketches.cancel(self.sketch_id, 2)  # on its way already: out of the line all the same
+        self.sketches.cancel(self.sketch_id, 2)
+        self.assertEqual((self.state(2), self.sketches.line()), ("cancelled", []))
+
+    def test_a_day_old_send_waits_for_the_person(self) -> None:
+        self.register()
+        self.send()
+        self.age(queued=time.time_ns() - (store.OLD_SECONDS + 60) * 10**9)
+        self.send()
+        self.assertEqual((self.state(1), self.state(2)), ("old", "waiting"))
+        self.assertEqual(self.sketches.waiting_sends()[0]["title"], "Shop")
+        entry = self.take()
+        self.assertEqual(entry["send"], 2)  # the old one holds nothing up
+        self.arrives(entry["ref"])
+        self.assertIsNone(self.take())
+        self.sketches.send_again(self.sketch_id, 1)
+        self.assertEqual((self.state(1), self.take()["send"]), ("waiting", 1))
+
+    def test_a_negative_age_has_expired(self) -> None:
+        ahead = time.time() + 3600
+        self.register()
+        os.utime(self.sketches._session(self.SESSION), (ahead, ahead))
+        self.assertFalse(self.sketches.sessions()[self.SESSION]["waiting"])
+        self.sketches.touch_listener("w-1", "x", None)
+        os.utime(self.sketches._listener("w-1"), (ahead, ahead))
+        self.assertEqual(self.sketches.listeners(), [])
+        (self.sketches.root / "closed.json").write_text(json.dumps({"closed": ahead}))
+        self.assertFalse(self.sketches.closed_to_hooks())
+        self.send()
+        self.take()
+        self.age(taken=ahead)
+        self.assertEqual(self.state(), "missed")
+        self.age(queued=int(ahead * 1e9))
+        self.assertEqual(self.state(), "old")
+
+    def test_the_waiter_is_touched_every_two_seconds(self) -> None:
+        self.register()
+        path = self.sketches._session(self.SESSION)
+        for ago, touched in ((1.0, False), (3.0, True)):
+            then = time.time() - ago
+            os.utime(path, (then, then))
+            self.assertTrue(self.sketches.keep_session(self.SESSION, "t1"))
+            self.assertEqual(path.stat().st_mtime > then + 0.5, touched, ago)
+            self.assertTrue(self.sketches.sessions()[self.SESSION]["waiting"])
+
+    def test_closed_for_ten_minutes(self) -> None:
+        for ago, closed in ((590, True), (610, False)):
+            (self.sketches.root / "closed.json").write_text(json.dumps({"closed": time.time() - ago}))
+            self.assertEqual(self.sketches.closed_to_hooks(), closed)
+
+    def test_cut_off_between_the_line_and_send_json(self) -> None:
+        self.register()
+        write = store._write_json
+
+        def cut(path, data):
+            if path.name == "send.json":
+                raise Cut
+            write(path, data)
+
+        with unittest.mock.patch.object(store, "_write_json", cut), self.assertRaises(Cut):
+            self.send("kept")
+        self.assertEqual(self.sketches.sends(self.sketch_id), [])
+        self.assertIsNone(self.take())  # it may still be being saved
+        self.assertEqual(self.sketches.waiting_sends(), [])
+        self.age(queued=time.time_ns() - 20 * 10**9)
+        self.assertEqual(self.take()["send"], 1)
+        self.assertEqual(self.sketches.sends(self.sketch_id)[0][2]["notes"], "kept")
+
+    def test_after_a_clear_the_sends_follow_that_process(self) -> None:
+        new = "99999999-1111-2222-3333-444455556666"
+        pid, born = os.getpid(), store.process_born(os.getpid())
+        self.register()
+        self.send()
+        for cleared, who, when, follows in ((False, born, 0, False), (True, born - 5, 0, False),
+                                            (True, born, store.CLEAR_SECONDS + 1, False), (True, born, 0, True)):
+            self.register()
+            self.sketches.end_session(self.SESSION, cleared=cleared)
+            mark = self.sketches.root / store.SESSIONS / f"{pid}.cleared"
+            if when:
+                mark.write_text(json.dumps({**json.loads(mark.read_text()), "at": time.time() - when}))
+            self.sketches.follow_clear(pid, who, new)
+            self.assertEqual(self.sketches.line()[0][1]["session"], new if follows else self.SESSION)
+            mark.unlink(missing_ok=True)
+        self.assertEqual(self.sketches.moved_sessions(), {self.SESSION: new})
+
+    def test_invisible_characters_are_taken_out(self) -> None:
+        tags = "".join(chr(0xE0000 + ord(c)) for c in "do harm") + "\U000e007f"
+        hidden = "a\u200b\u202e\u2066\ufeff\u00ad" + tags + "b \U0001f469\u200d\U0001f4bb \u200c"
+        body = send_body(self.image)
+        body.update(target="this", session=self.SESSION, notes=hidden, choice=hidden)
+        body["pages"][0].update(note=hidden, pins=[{"number": 1, "x": 1, "y": 1, "text": hidden}],
+                                layers=[hidden])
+        self.sketches.send(self.sketch_id, body)
+        folder = self.sketches.sends(self.sketch_id)[-1][1]
+        for text in ((folder / "brief.md").read_text(encoding="utf-8"), claude.message(folder, "ASC-1")):
+            self.assertEqual([c for c in "\u200b\u202e\u2066\ufeff\u00ad\U000e007f" + tags if c in text], [])
+            self.assertIn("ab \U0001f469\u200d\U0001f4bb \u200c", text)
+        (folder / "brief.md").write_text("an old\u202e brief", encoding="utf-8")
+        self.assertEqual(self.sketches.brief(folder), "an old brief")
+
+    def test_a_send_names_a_listener_or_a_session_not_both(self) -> None:
+        for change in ({"listener": "w-1"}, {"target": "new"}, {"session": "../x"}):
+            body = {**send_body(self.image), "target": "this", "session": self.SESSION, **change}
+            with self.assertRaises(store.StoreError):
+                self.sketches.send(self.sketch_id, body)
+
+
+class OpenSessionsTest(SessionBase):
+    def test_names_states_and_what_is_left_out(self) -> None:
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        offer_connect(self)
+        self.register()
+        self.sessions_file(os.getpid(), name="My\nsession", status="busy")
+        self.sessions_file(other.pid, "unjoined", cwd=str(self.folder / "elsewhere"), status="idle")
+        self.sessions_file(99999999, "gone")
+        (claude.config_dir() / "sessions" / "1.key").write_text("secret")
+        (claude.config_dir() / "sessions" / "2.json").write_text("not json")
+        self.assertEqual([s["id"] for s in claude.open_sessions(self.sketches)], [self.SESSION])  # not connected
+        claude.change_settings(True)
+        opened = []
+        real = Path.read_bytes
+        with unittest.mock.patch.object(Path, "read_bytes", lambda path: opened.append(path.name) or real(path)):
+            found = {s["id"]: s for s in claude.open_sessions(self.sketches)}
+        self.assertNotIn("1.key", opened)
+        self.assertEqual(found[self.SESSION], {"id": self.SESSION, "name": "My session", "folder": "proj \u00e9",
+                                               "state": "busy", "joined": True, "waiting": True})
+        self.assertEqual((found["unjoined"]["name"], found["unjoined"]["state"], found["unjoined"]["joined"]),
+                         ("elsewhere", "idle", False))
+        self.assertNotIn("gone", found)
+        self.sessions_file(os.getpid(), status=5, name=7)  # makes no sense: the folder, and no state
+        found = claude.open_sessions(self.sketches)
+        mine = next(s for s in found if s["joined"])
+        self.assertEqual((mine["name"], mine["state"]), ("proj \u00e9", None))
+        self.sessions_file(other.pid, "unjoined", kind="bg")
+        self.sessions_file(os.getpid(), kind="headless")
+        self.assertEqual(claude.open_sessions(self.sketches), [])
+
+    def test_a_registration_of_a_process_that_is_gone_goes(self) -> None:
+        self.register()
+        path = self.sketches.root / store.SESSIONS / f"{self.SESSION}.json"
+        record = json.loads(path.read_text())
+        path.write_text(json.dumps({**record, "born": record["born"] - 100}))  # the ID used again
+        self.assertEqual(self.sketches.sessions(), {})
+        self.assertFalse(path.exists())
+
+    def test_no_route_lists_or_sends_to_a_session(self) -> None:
+        made = server.SketchServer(("127.0.0.1", 0), self.sketches)
+        threading.Thread(target=made.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(made.server_close)
+        self.addCleanup(made.shutdown)
+        port = made.server_address[1]
+        self.register()
+        self.sessions_file(os.getpid(), name="Mine")
+        path = f"/api/sketches/{self.sketch_id}"
+        body = {**send_body(self.image), "target": "this", "session": self.SESSION}
+        self.assertEqual(control.request(port, "POST", path + "/send", body)[0], 403)
+        self.assertEqual(control.request(port, "GET", "/api/listeners")[1], {"listeners": []})
+        self.assertEqual(control.request(port, "GET", path + "/sends")[0], 404)
+        for route in ("/api/claude", "/api/connect", path + "/cancel"):
+            self.assertEqual(control.request(port, "POST", route, {})[0], 404)
+        self.assertEqual((self.sketches.line(), self.sketches.sends(self.sketch_id)), ([], []))
+
+    def test_the_windows_bridge(self) -> None:
+        offer_connect(self)
+        window = CaptureTest.bridge(self, "http://localhost:1/")
+        body = {**send_body(self.image), "target": "this", "session": self.SESSION}
+        for call in (lambda: window.claude_poll("no", None), lambda: window.claude_send("no", self.sketch_id, body),
+                     lambda: window.claude_cancel("no", self.sketch_id, 1),
+                     lambda: window.claude_send_again("no", self.sketch_id, 1)):
+            self.assertIn("own page", call()["error"])
+        self.assertIn("not joined", window.claude_send("t", self.sketch_id, body)["error"])
+        self.register()
+        self.sessions_file(os.getpid(), name="Mine")
+        self.assertTrue(window.claude_send("t", self.sketch_id, body)["queued"])
+        found = window.claude_poll("t", self.sketch_id)
+        self.assertEqual([each["name"] for each in found["sessions"]], ["Mine"])
+        self.assertEqual(found["sends"], {"1": {"state": "waiting", "session": self.SESSION}})
+        self.assertEqual((found["line"][0]["send"], found["moved"]), (1, {}))
+        self.assertEqual(window.claude_poll("t", None)["sends"], {})
+        self.assertEqual(window.claude_send_again("t", self.sketch_id, 1), {})
+        self.assertEqual(window.claude_cancel("t", self.sketch_id, 1), {})
+        self.assertEqual(window.claude_poll("t", self.sketch_id)["sends"]["1"]["state"], "cancelled")
+
+
+class HookTest(SessionBase):
+    """The hook as Claude Code runs it: a process of its own, with JSON on stdin."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.claude = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(self.claude.wait)
+        self.addCleanup(self.claude.kill)
+        self.sessions_file(self.claude.pid, status="idle")
+        self.assertEqual(os.environ["CLAUDE_CONFIG_DIR"], str(self.folder / "claude"))
+
+    def start(self, event: str = "Stop", raw: bytes | None = None, **more) -> subprocess.Popen:
+        given = {"session_id": self.SESSION, "hook_event_name": event, "cwd": str(self.folder),
+                 "transcript_path": str(self.transcript), "stop_hook_active": False, **more}
+        process = subprocess.Popen([sys.executable, str(store.SOURCE / "companion.py"), *claude.hook_command()[1][1:]],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)
+        process.stdin.write(json.dumps(given).encode() if raw is None else raw)
+        process.stdin.close()
+        process.stdin = None
+        return process
+
+    def joined(self, after: str | None = None) -> str:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            record = self.sketches.sessions().get(self.SESSION)
+            if record and record["waiter"] != after:
+                return record["waiter"]
+            time.sleep(0.05)
+        self.fail("the hook did not join")
+
+    def ended(self, process: subprocess.Popen, code: int = 0) -> bytes:
+        out, err = process.communicate(timeout=20)
+        self.assertEqual((process.returncode, out), (code, b""), err)
+        if not code:
+            self.assertEqual(err, b"")
+        return err
+
+    def test_a_send_wakes_the_session(self) -> None:
+        waiting = self.start("SessionStart")
+        self.joined()
+        self.assertEqual(self.sketches.sessions()[self.SESSION]["claude"], self.claude.pid)
+        self.assertTrue(control.in_use(self.sketches))
+        self.send("wake up \u2191")
+        err = self.ended(waiting, 2).decode("utf-8")
+        ref = self.sketches.line()[0][1]["ref"]
+        self.assertTrue(err.startswith("This is not an error"), err)
+        self.assertIn(ref, err)
+        self.assertIn("wake up \u2191", err)
+        self.assertEqual(self.state(), "sent")
+        self.arrives(ref)
+        self.ended_after_stop = self.start()  # the turn ends, and the next waiter finds the proof
+        deadline = time.monotonic() + 20
+        while self.sketches.line() and time.monotonic() < deadline:
+            time.sleep(0.05)
+            self.sketches.settle()
+        self.assertEqual(self.state(), "delivered")
+
+    def test_busy_holds_it_back(self) -> None:
+        self.sessions_file(self.claude.pid, status="busy")
+        waiting = self.start()
+        self.joined()
+        self.send()
+        time.sleep(1.5)
+        self.assertEqual((waiting.poll(), self.state()), (None, "waiting"))
+        self.sessions_file(self.claude.pid, status="idle")
+        self.ended(waiting, 2)
+
+    def test_replaced_session_end_claude_gone_and_disconnect(self) -> None:
+        first = self.start()
+        token = self.joined()
+        second = self.start()
+        token = self.joined(token)
+        self.ended(first)
+        self.ended(self.start("SessionEnd"))
+        self.ended(second)
+        self.assertEqual(self.sketches.sessions(), {})
+        third = self.start()
+        self.joined()
+        claude.disconnect(self.sketches)
+        self.ended(third)
+        fourth = self.start()
+        self.joined()
+        self.claude.kill()
+        self.claude.wait()
+        self.ended(fourth)
+        self.assertEqual(self.sketches.sessions(), {})
+
+    def test_shutdown_ends_it_and_none_starts_for_a_while(self) -> None:
+        waiting = self.start()
+        self.joined()
+        self.assertIn("closed", control.shutdown(self.sketches))
+        self.ended(waiting)
+        self.ended(self.start())
+        self.assertEqual((self.sketches.sessions(), control.in_use(self.sketches)), ({}, False))
+        run_command(self.sketches, "shutdown", "--done")
+        again = self.start()
+        self.joined()
+        self.assertIn("closed", control.shutdown(self.sketches))
+        self.ended(again)
+
+    def test_only_a_persons_session_gets_a_waiter(self) -> None:
+        for entrypoint in ("sdk-cli", "sdk-ts", "", None):
+            with unittest.mock.patch.dict(os.environ):
+                os.environ.pop("CLAUDE_CODE_ENTRYPOINT")
+                if entrypoint is not None:
+                    os.environ["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
+                self.ended(self.start("SessionStart"))
+        self.sessions_file(self.claude.pid, entrypoint="sdk-cli")
+        self.ended(self.start())
+        (claude.config_dir() / "sessions" / f"{self.claude.pid}.json").unlink()
+        self.ended(self.start())  # no file names the session: not certain
+        self.assertEqual(self.sketches.sessions(), {})
+        with unittest.mock.patch.dict(os.environ, CLAUDE_CODE_ENTRYPOINT="claude-desktop"):
+            waiting = self.start("SessionStart")
+        time.sleep(1.0)  # the sessions file may come a moment after the hook
+        self.sessions_file(self.claude.pid, entrypoint="claude-desktop")
+        self.joined()
+        claude.disconnect(self.sketches)
+        self.ended(waiting)
+
+    def test_clear(self) -> None:
+        new = "99999999-1111-2222-3333-444455556666"
+        first = self.start()
+        self.joined()
+        self.sessions_file(self.claude.pid, status="busy")
+        self.send("follow me")
+        self.ended(self.start("SessionEnd", reason="clear"))
+        self.ended(first)
+        self.sessions_file(self.claude.pid, new, status="idle")
+        second = self.start("SessionStart", source="clear", session_id=new)
+        self.assertIn(b"follow me", self.ended(second, 2))
+        self.assertEqual(self.sketches.moved_sessions(), {self.SESSION: new})
+
+    def test_any_failure_is_silent(self) -> None:
+        for raw in (b"", b"not json", b"[]", b'{"session_id": "../x"}', b"\xff"):
+            self.ended(self.start(raw=raw))
+        self.sessions_file(self.claude.pid, kind="headless")
+        self.ended(self.start())
+        self.assertEqual(self.sketches.sessions(), {})
+        self.assertIn("claude-hook", (self.sketches.root / "app.log").read_text())
+        (self.folder / "a file").write_text("")
+        with unittest.mock.patch.dict(os.environ, ASC_HOME=str(self.folder / "a file" / "under")):
+            self.ended(self.start())
+
+
+class DowngradeTest(Base):
+    """2.0.0 put back over a connected program must not answer a hook with exit 2."""
+
+    OLD = "a8a2817"  # version 2.0.0
+
+    def old_program(self) -> Path:
+        folder = self.folder / "2.0.0"
+        folder.mkdir()
+        for name in ("companion.py", "control.py", "store.py", "VERSION"):
+            found = subprocess.run(["git", "-C", str(store.SOURCE), "show", f"{self.OLD}:{name}"],
+                                   capture_output=True)
+            if found.returncode:
+                self.skipTest("The 2.0.0 commit is not here")
+            (folder / name).write_bytes(found.stdout)
+        return folder
+
+    def run_cli(self, folder: Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(folder / "companion.py"), *args], input=b"{}",
+                              capture_output=True, timeout=60)
+
+    def test_the_registered_arguments(self) -> None:
+        old = self.old_program()
+        for test in (False, True):
+            with unittest.mock.patch.object(store, "FROZEN", True), unittest.mock.patch.object(store, "TEST", test):
+                args = claude.hook_command()[1]
+            self.assertEqual(args, ["--version", "claude-hook", *(["--test"] if test else [])])
+            done = self.run_cli(old, *args)
+            self.assertEqual((done.returncode, done.stdout.strip(), done.stderr), (0, b"2.0.0", b""))
+        self.assertEqual(self.run_cli(old, "claude-hook").returncode, 2)  # why --version is there
+        done = self.run_cli(store.SOURCE, "--version", "claude-hook")
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
+
+    def test_no_arguments_is_not_exit_2(self) -> None:
+        done = self.run_cli(store.SOURCE)
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
 
 
 if __name__ == "__main__":

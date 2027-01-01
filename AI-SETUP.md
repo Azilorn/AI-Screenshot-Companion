@@ -17,6 +17,7 @@ Say this in your own words before downloading:
 - It installs for their user only, without administrator rights, and comes with no warranty.
 - It can capture windows and screens, only when they press Capture.
 - Pictures and notes they send will be read by you, so your provider's terms and privacy policy apply.
+- If they connect it to Claude Code (step 7), their Claude settings file gets hooks, and each open session runs a small waiting process.
 
 ## 3. Download and check it (Ask)
 In PowerShell:
@@ -62,12 +63,17 @@ The skill tells you how to open the program, wait for a sketch and read it:
 Show the person where it will go, then save it:
 - **Claude Code:** `~/.claude/skills/ai-screenshot-companion/SKILL.md`
 - **Another agent with skills in this format:** its own personal skills folder. Check its documentation for the place.
-- **An agent without skills:** add the text below the `---` header to its personal or global instructions, or use step 7.
+- **An agent without skills:** add the text below the `---` header to its personal or global instructions, or use step 8.
 - **A chat without commands or file access:** it cannot use the skill. The person can still use **Copy** and paste the picture into the chat.
 
 Do not replace a different skill with the same name without asking. The person may need to start a new session before it is found.
 
-## 7. Add it to one project (optional, Ask)
+## 7. Claude Code: connect (optional, the person does it)
+In the program's window, under "Send to", they can press **Connect to Claude**. It shows the addition to `~/.claude/settings.json` (or `settings.json` in `CLAUDE_CONFIG_DIR`) and changes it only when they press **Connect**. It needs Claude Code 2.1.139 or later. Open sessions then appear in "Send to" and receive sends without running `wait`. Each runs one small waiting process.
+
+Tell them about the button; do not add the hooks yourself. Other AI tools cannot be connected this way: they use `wait` or the line to paste.
+
+## 8. Add it to one project (optional, Ask)
 Ask whether they want this in the project they are working on. If they do, find its instruction file: `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.cursor/rules/` or whatever that agent reads. Show the exact text and the file, then add it without changing anything else:
 
 ```markdown
@@ -81,14 +87,14 @@ If the agent has no skills, replace "used through the skill" with the path of th
 
 If the instruction file is shared through git, say that the note will reach everyone who uses the project, including people who have not installed the program.
 
-## 8. Report back
+## 9. Report back
 Say what was installed and where, which files you added or changed, and how to undo it.
 
 ## Removing it
 Ask first, and do only the parts they want:
-1. **Program:** the person opens Settings > Apps > Installed apps, and uninstalls AI-Screenshot-Companion. Their sketches are kept unless they tick the box, which sends them to the Recycle Bin.
+1. **Program:** the person opens Settings > Apps > Installed apps, and uninstalls AI-Screenshot-Companion. Their sketches are kept unless they tick the box, which sends them to the Recycle Bin. Uninstalling also takes its hooks out of the Claude settings; to do only that, they press **Disconnect from Claude**.
 2. **Skill:** delete the `ai-screenshot-companion` folder you added in step 6.
-3. **Project note:** remove the section you added in step 7 and nothing else.
+3. **Project note:** remove the section you added in step 8 and nothing else.
 4. **Download:** delete the two files from step 3, and their folder only if it is then empty.
 
 Never delete `Documents\AI-Screenshot-Companion Files` yourself: it holds the person's sketches.

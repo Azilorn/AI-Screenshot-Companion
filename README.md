@@ -11,7 +11,8 @@ It is a Windows desktop program. It captures **any program on your screen**, and
 ## What it does
 
 - **Capture any program.** Pick an open window, take a whole screen, or freeze the screen and drag around an area. A short delay gives you time to open a menu.
-- **Numbered pins with arrows.** Click for a number, or drag to point a dotted arrow at the exact spot. Write "make 2 bigger" and your AI gets the pixel that pin 2 points to.
+- **Numbered pins with arrows.** Click for a number, or drag to point a dotted arrow at the exact spot, and type what you mean by it. Your AI gets each number's text and the pixel it points to.
+- **Send to an open Claude Code session**, as often as you like, and see that it was delivered.
 - **Several screenshots at once.** A strip along the top shows every screenshot with your drawing on it. Each has its own note. Send one, or all the ticked ones together.
 - **Drawing tools.** Pen, highlighter, eraser, paint bucket, lines, arrows, boxes, ellipses and text, with a full color picker.
 - **Layers.** Add, hide, lock, reorder and fade them. The screenshot sits on its own locked layer.
@@ -59,11 +60,22 @@ Read https://raw.githubusercontent.com/Azilorn/AI-Screenshot-Companion/main/AI-S
 
 Sending reaches your AI when it is waiting for you, which the skill sets up. If nothing is waiting, your work is saved and you get a line to paste into any AI chat that can read files on your PC. **Copy** works for chats that only take pasted pictures.
 
+### With Claude Code
+Press **Connect to Claude** under "Send to". It shows what it adds to your Claude settings (`~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR`) and changes the file only after you press **Connect**. It adds hooks. The whole file is written again with its other contents kept, and the first time a copy stays beside it (`settings.json.before-ai-screenshot-companion`). The copy holds whatever your file held, keys and tokens included, so treat it the same way, or delete it. It needs Claude Code 2.1.139 or later.
+
+- Your open sessions then appear in "Send to". One that has not joined yet joins after its next reply.
+- **Each open session runs one small waiting process** from this program, until the session ends. `claude -p` and SDK runs get none.
+- A send shows as Waiting for its turn, Sent, then Delivered. Delivered means that the session's transcript file, which is searched for the send's reference and nothing else, shows that Claude has it.
+- **Waiting in Claude** means that Claude is keeping it: type anything in that session and it will read it.
+- Every send still waiting has a **Cancel**. After a day it is no longer sent by itself: press **Send again** or **Cancel**.
+- Sessions are listed and sent to only in the program's window, not when the page is open in a web browser.
+- **Disconnect from Claude**, in the same place, takes the hooks out again and clears what is waiting. So does uninstalling. If the installed program is broken and cannot do it, open your Claude settings and, under `hooks`, delete the entries of `SessionStart`, `Stop` and `SessionEnd` whose `command` ends in `ai-screenshot-companion-cli.exe`.
+
 Some programs block screen capture, such as video players with protected films. AI-Screenshot-Companion then says so and adds nothing. A game or chat overlay that covers the whole screen can also stop a window from being captured: use Screen or Area, or close the overlay.
 
 ## Update
 
-Run the newer installer. It saves and closes the program first, and keeps your sketches.
+Run the newer installer. It saves and closes the program first, and keeps your sketches. Connected Claude sessions join again at their next reply. If you go back to version 2.0, disconnect first: it cannot use the hooks or take them out.
 
 **From version 1:** each sketch becomes a `.sketch` file the first time 2.0 starts. The originals are kept in `Documents\AI-Screenshot-Companion Files\Old format`. Delete that folder yourself once you are happy. The project screens feature of version 1 is gone: use **Capture**, or let your AI add picture files.
 
@@ -80,7 +92,7 @@ Open Windows **Settings > Apps > Installed apps**, find **AI-Screenshot-Companio
 - **AI-generated.** An AI agent wrote the code, installer, tests and documentation. It has automated tests and AI reviews, but no independent human code review or security audit. Read the source if that matters to you.
 - **No warranty.** It is provided as is, under the [MIT licence](LICENSE). You use it at your own risk. Keep backups of anything you cannot lose.
 - **Unsigned installer.** Windows cannot confirm who published it. Download it only from this repo's releases.
-- **What you send goes to your AI.** The program has no account, tracking or upload of its own, and its local server only accepts connections from your PC. When you press Send, your AI agent reads the pictures and notes, and its provider's terms and privacy policy apply. Do not send passwords, personal details or confidential work unless you are allowed to.
+- **What you send goes to your AI.** The program has no account, tracking or upload of its own, and its local server only accepts connections from your PC, so other programs on your PC can use it too. When you press Send, your AI agent reads the pictures and notes, and its provider's terms and privacy policy apply. Do not send passwords, personal details or confidential work unless you are allowed to.
 - **Captures can show more than you meant,** such as a notification or a name in a window title. Look at each picture before you send it.
 - **Sketch files from other people** can hold text that your AI will read. Open only files you trust, and check the notes before you send them on.
 - **AI makes mistakes.** Your agent can misread a drawing or a note. Check what it does.

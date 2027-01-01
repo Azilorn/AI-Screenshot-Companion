@@ -198,6 +198,7 @@ html.short #tools { gap: 0.1875rem; }
 #strip.open .shot canvas { position: absolute; inset: 0; margin: auto; }
 #strip.open .card-title { flex: none; justify-content: space-between; }
 #strip.open .card-name { max-width: none; }
+#strip.open .card-state { flex: none; white-space: normal; }
 #strip.open .card-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; flex: none; height: 2.8em; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.6875rem; line-height: 1.4; color: var(--muted); }
 
 #statusbar { display: flex; align-items: center; gap: 0.875rem; padding: 0.125rem 0.5rem; background: var(--panel); border-top: 1px solid var(--line); color: var(--muted); white-space: nowrap; overflow: hidden; }
@@ -235,14 +236,34 @@ body.no-panel #panel { display: none; }
 #layers li button[aria-pressed=false] { color: var(--muted); }
 #layers li .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; background: none; border: 0; font-size: 0.8125rem; }
 #layers li input { flex: 1; min-width: 0; padding: 1px 0.25rem; }
-fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.625rem; }
-legend { padding: 0; margin-bottom: 0.25rem; color: var(--muted); }
+#numbers-part { display: flex; flex-direction: column; gap: 0.25rem; }
+#numbers-part h3 { margin: 0; font-size: inherit; font-weight: 400; overflow-wrap: anywhere; }
+#numbers { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.25rem; max-height: 14rem; overflow-y: auto; }
+#numbers li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0.25rem; padding: 0.1875rem; border: 1px solid transparent; border-radius: 0.25rem; }
+#numbers li.selected { border-color: var(--accent); background: #33415e; }
+#numbers .badge { min-width: 1.625rem; height: 1.625rem; padding: 0 0.25rem; border-radius: 1rem; font-weight: 700; }
+#numbers input { width: 100%; min-width: 0; }
+#numbers .why { grid-column: 2 / -1; color: var(--muted); font-size: 0.6875rem; }
+#numbers li.unsent .badge, #numbers li.unsent input { opacity: 0.5; }
+#send-to { width: 100%; min-width: 0; }
+#send-info { color: var(--muted); overflow-wrap: anywhere; }
+#send-info:empty { display: none; }
+#claude-addition { margin: 0; padding: 0.5rem; max-height: 40vh; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 0.25rem; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.75rem; }
+#claude-addition:empty { display: none; }
+#dlg-claude { width: min(36rem, 94vw); }
+.card-state { color: var(--muted); font-size: 0.6875rem; white-space: nowrap; }
+.card-state:empty { display: none; }
+.card-state.missed { color: var(--warn); }
 #notes, #page-note { resize: vertical; }
 #page-note-label { overflow-wrap: anywhere; }
-#listener-info, #send-result { color: var(--muted); }
-#send-result:empty, #listener-info:empty { display: none; }
+#send-result { color: var(--muted); }
+#send-result:empty { display: none; }
 #paste-box { display: flex; flex-direction: column; gap: 0.375rem; }
 #paste-line { resize: vertical; word-break: break-all; }
+#line-part h3 { margin: 0 0 0.25rem; font-size: inherit; }
+#line { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.5rem; }
+#line li { display: flex; flex-wrap: wrap; gap: 0.375rem; align-items: center; }
+#line span { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
 
 dialog {
   background: var(--panel);

@@ -44,10 +44,12 @@ except OSError:
 SKETCHES, SENT, UNSAVED, OLD_FORMAT = "Sketches", "Sent", "Unsaved", "Old format"
 OLD_SKETCHES = "sketches"
 # What the program itself makes in the data folder, and so all that remove-data takes away.
-OWN_FOLDERS = (SKETCHES, OLD_SKETCHES, SENT, UNSAVED, OLD_FORMAT, "listeners", "webview")
+# SESSIONS holds the Claude sessions that joined; LINE, the sends waiting for them.
+SESSIONS, LINE = "claude", "line"
+OWN_FOLDERS = (SKETCHES, OLD_SKETCHES, SENT, UNSAVED, OLD_FORMAT, SESSIONS, LINE, "listeners", "webview")
 _OWN = (r"(app-\d{1,5}\.json|window\.json|app\.log|settings\.json|approvals\.json|known\.json"
         r"|converted\.json|convert\.lock"
-        r"|known\.lock|converting\.json)")
+        r"|known\.lock|converting\.json|line\.lock|closed\.json)")
 OWN_FILES = re.compile(rf"{_OWN}|\.{_OWN}\.[0-9a-f]{{8}}\.tmp")
 DEFAULT_PORT = 8797 if TEST else 8766
 # Seconds Setup and the uninstaller wait for a data folder in use. The web view was measured to hold
@@ -59,6 +61,23 @@ RECYCLE_FLAGS = 0x40 | 0x10 | 0x4 | 0x400 | 0x80000 | 0x100000
 MAX_BYTES = 32 * 1024 * 1024  # a picture, or a request
 MAX_PINS = 200  # on one sent page
 MAX_PIN_VALUE = 100000
+MAX_PIN_TEXT = 500
+# Sends to a Claude session. One that was taken and is nowhere in the transcript by then goes back in
+# the line. After SOON_TRIES it is only tried again every LATER_SECONDS, and after MOST_TRIES not at all.
+RECEIVE_SECONDS = 30.0
+SOON_TRIES, LATER_SECONDS, MOST_TRIES = 3, 600.0, 10
+ARMED_SECONDS = 3.0  # a new waiter gives the transcript this long before it takes one again
+OLD_SECONDS = 24 * 3600  # a send that waited this long waits for the person
+COMPLETE_SECONDS = 10.0  # a send in the line with no send.json by then was cut off while saved
+CLOSED_SECONDS = 600.0  # how long after shutdown no hook starts to wait
+TOUCH_SECONDS = 2.0  # how often a Claude session's waiter shows it is alive
+SESSION_STALE_SECONDS = 7.0  # and after how long without that it counts as gone
+CLEAR_SECONDS = 60.0  # between a session's /clear and the start of the one after it
+MOVED_SECONDS = 30 * 24 * 3600  # how long the choice of a cleared session is still followed
+MOST_ROW = 64 * 1024 * 1024  # of a transcript
+# In the row Claude writes when it keeps a wake for the person's next prompt.
+WAKE_LIMIT = b"started no turn: hook wake limit reached"
+JOINERS = "\u200c\u200d"  # invisible, but emoji and some scripts need them
 STALE_SECONDS = 5.0
 READ_SECONDS = 3.0  # how long a send waits for its listener to read it
 BLANK_SIZE = (1280, 720)
@@ -141,10 +160,33 @@ def check_pins(value: object) -> list[dict]:
         keys = {"number", "x", "y"}
         if isinstance(pin, dict) and ("x2" in pin or "y2" in pin):
             keys |= {"x2", "y2"}
-        if not (isinstance(pin, dict) and set(pin) == keys
+        if not (isinstance(pin, dict) and set(pin) - {"text"} == keys
                 and all(type(pin[k]) is int and abs(pin[k]) <= MAX_PIN_VALUE for k in keys)):
-            raise StoreError("A pin needs whole numbers 'number', 'x' and 'y', and may add 'x2' and 'y2'")
+            raise StoreError("A pin needs whole numbers 'number', 'x' and 'y', and may add 'x2', 'y2' "
+                             "and 'text'")
+        text = pin.get("text", "")
+        if not isinstance(text, str) or len(text) > MAX_PIN_TEXT:
+            raise StoreError(f"A pin's 'text' must be text of at most {MAX_PIN_TEXT} characters")
     return value
+
+
+def pin_text(value: str) -> str:
+    """A number's text as it is kept: one line. Spaces stay as they were typed."""
+    return "".join(" " if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c
+                   for c in value)[:MAX_PIN_TEXT]
+
+
+def plain(text: str) -> str:
+    """Without characters that are invisible or turn text around, which could hide something from
+    the person that the AI still reads. The tag block, which can spell out text, is all such."""
+    return "".join(c for c in text if c in JOINERS
+                   or not ("\U000e0000" <= c <= "\U000e007f" or unicodedata.category(c) == "Cf"))
+
+
+def _fresh(since: float, seconds: float) -> bool:
+    """Whether `since` is less than `seconds` ago. A time in the future is not, as the clock was
+    changed; half a second of it is only the clock's own grain."""
+    return -0.5 <= time.time() - since < seconds
 
 
 def check_note(value: object) -> str:
@@ -429,6 +471,8 @@ def _repair_object(found: dict) -> dict | None:
         if not (size(4) and take("x") and take("y") and take("number", 0, MOST_COORDINATE)):
             return None
         good["number"] = int(good["number"])
+        if isinstance(found.get("text"), str) and found["text"]:
+            good["text"] = pin_text(found["text"])
         if "x2" in found or "y2" in found:
             if not (take("x2") and take("y2")):
                 good.pop("x2", None)
@@ -1413,7 +1457,7 @@ class Store:
     def brief(folder: Path) -> str:
         """The text of a send's brief.md, naming its pictures where they are now: the data
         folder may have been renamed or converted since it was written."""
-        lines = (folder / "brief.md").read_text(encoding="utf-8").split("\n")
+        lines = plain((folder / "brief.md").read_text(encoding="utf-8")).split("\n")
         for i, line in enumerate(lines):
             kind, found, path = line.partition(": ")
             if found and kind in ("Drawn", "Original"):
@@ -1678,11 +1722,307 @@ class Store:
         found = []
         for path in sorted((self.root / "listeners").glob("*.json")):
             try:
-                if time.time() - path.stat().st_mtime <= STALE_SECONDS:
+                if _fresh(path.stat().st_mtime, STALE_SECONDS):
                     found.append(_read_json(path))
             except (OSError, ValueError):
                 continue
         return found
+
+    # ---- Claude sessions that joined, each with the one hook process that waits for it
+
+    def _session(self, session_id: str) -> Path:
+        return self.root / SESSIONS / f"{check_id(session_id)}.json"
+
+    def register_session(self, session_id: str, record: dict) -> None:
+        """Takes the place of the session's earlier waiter: only the token written last is kept."""
+        path = self._session(session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self._only_one("line.lock"):
+            _write_json(path, record)
+
+    def keep_session(self, session_id: str, token: str) -> bool:
+        """Shows the waiter is alive. False once another took its place or the registration is
+        gone. Never makes the file again."""
+        path = self._session(session_id)
+        if _read_object(path).get("waiter") != token:
+            return False
+        try:
+            if not _fresh(path.stat().st_mtime, TOUCH_SECONDS):
+                _retry(lambda: os.utime(path))
+        except FileNotFoundError:
+            return False
+        return True
+
+    def end_session(self, session_id: str, cleared: bool = False) -> None:
+        """After /clear, notes which Claude process the session was in, for the one that follows."""
+        path = self._session(session_id)
+        if not path.is_file():
+            return
+        with self._only_one("line.lock"):
+            record = _read_object(path)
+            if cleared and type(record.get("claude")) is int:
+                _write_json(path.with_name(f"{record['claude']}.cleared"), {
+                    "session": session_id, "born": record.get("born"), "at": time.time()})
+            _retry(lambda: path.unlink(missing_ok=True))
+
+    def follow_clear(self, claude: int, born: float, session_id: str) -> None:
+        """Gives the sends of the session that this Claude process cleared to the one it started.
+        Only that process, by its ID and start, and only just after: never a guess."""
+        mark = self.root / SESSIONS / f"{claude}.cleared"
+        if not mark.is_file():
+            return
+        with self._only_one("line.lock"):
+            found = _read_object(mark)
+            mark.unlink(missing_ok=True)
+            old, at = found.get("session"), found.get("at")
+            if (found.get("born") != born or type(at) is not float or not _fresh(at, CLEAR_SECONDS)
+                    or not ID.fullmatch(str(old)) or old == session_id):
+                return
+            for path, entry in self.line():
+                if entry["session"] == old:
+                    entry.pop("transcript", None)  # it has a new one
+                    _write_json(path, {**entry, "session": check_id(session_id)})
+            _write_json(mark.with_name(f"{old}.moved"), {"to": session_id})
+
+    def moved_sessions(self) -> dict[str, str]:
+        """Which session took the place of which at a /clear, so that a choice can follow."""
+        found = {}
+        for path in (self.root / SESSIONS).glob("*.moved"):
+            with contextlib.suppress(OSError):
+                if not _fresh(path.stat().st_mtime, MOVED_SECONDS):
+                    path.unlink(missing_ok=True)
+                    continue
+                to = _read_object(path).get("to")
+                if ID.fullmatch(path.stem) and ID.fullmatch(str(to)):
+                    found[path.stem] = to
+        return found
+
+    def remove_sessions(self) -> None:
+        for pattern in ("*.json", "*.cleared"):
+            for path in (self.root / SESSIONS).glob(pattern):
+                _retry(lambda: path.unlink(missing_ok=True))
+
+    def sessions(self) -> dict[str, dict]:
+        """The joined sessions whose Claude process still runs, by ID. `waiting` is whether a hook
+        process waits for it now. The others are taken away, as Claude may be closed hard."""
+        found = {}
+        for path in sorted((self.root / SESSIONS).glob("*.json")):
+            if not ID.fullmatch(path.stem):
+                continue
+            record = _read_object(path)
+            try:
+                waiting = _fresh(path.stat().st_mtime, SESSION_STALE_SECONDS)
+            except OSError:
+                continue
+            if not record or process_born(record.get("claude")) != record.get("born"):
+                with contextlib.suppress(OSError):
+                    with self._only_one("line.lock"):
+                        if _read_object(path) == record:  # not registered anew meanwhile
+                            path.unlink(missing_ok=True)
+                continue
+            found[path.stem] = {**record, "waiting": waiting}
+        return found
+
+    def close_to_hooks(self, closed: bool) -> None:
+        """While closed, no hook starts to wait: the program's files are about to be replaced."""
+        path = self.root / "closed.json"
+        if not closed:
+            _retry(lambda: path.unlink(missing_ok=True))
+        elif self.root.is_dir():
+            _write_json(path, {"closed": time.time()})
+
+    def closed_to_hooks(self) -> bool:
+        found = _read_object(self.root / "closed.json").get("closed")
+        return type(found) is float and _fresh(found, CLOSED_SECONDS)
+
+    # ---- the line of sends for Claude sessions
+    #
+    # One file for each send that is not yet proven delivered. It is "waiting" or "taken", and every
+    # change is one atomic write under line.lock, so a crash at any point leaves it in one of the two.
+    # The entry is written before send.json, and holds what that will say.
+
+    def queue(self, session_id: str, sketch_id: str, title: str, record: dict) -> None:
+        folder = self.root / LINE
+        folder.mkdir(parents=True, exist_ok=True)
+        with self._only_one("line.lock"):
+            _write_json(folder / f"{check_id(record['ref'].lower())}.json", {
+                "session": check_id(session_id), "ref": record["ref"], "sketch": check_id(sketch_id),
+                "send": record["send"], "title": title, "record": record, "queued": time.time_ns(),
+                "state": "waiting", "tries": 0})
+
+    def line(self) -> list[tuple[Path, dict]]:
+        """The sends not yet proven delivered, oldest first."""
+        found = []
+        for path in (self.root / LINE).glob("*.json"):
+            entry = _read_object(path)
+            if (ID.fullmatch(str(entry.get("session"))) and ID.fullmatch(str(entry.get("sketch")))
+                    and type(entry.get("send")) is int and type(entry.get("queued")) is int
+                    and isinstance(entry.get("ref"), str) and type(entry.get("tries")) is int
+                    and entry.get("state") in ("waiting", "taken")):
+                found.append((path, entry))
+        return sorted(found, key=lambda each: (each[1]["queued"], each[0].name))
+
+    def send_folder(self, entry: dict) -> Path:
+        return self.root / SENT / entry["sketch"] / str(entry["send"])
+
+    def _settle(self, path: Path, entry: dict, transcript: str | None) -> dict | None:
+        """Brings one entry up to date, under line.lock. None if it is not, or not yet, one to act on.
+        It leaves the line once the transcript shows that Claude has it in front of it."""
+        folder = self.send_folder(entry)
+        if ((folder / "delivered").exists() or (folder / "cancelled").exists()
+                or not (folder / "brief.md").is_file()):
+            path.unlink(missing_ok=True)
+            return None
+        if not (folder / "send.json").is_file():
+            if _fresh(entry["queued"] / 1e9, COMPLETE_SECONDS) or not isinstance(entry.get("record"), dict):
+                return None  # still being saved
+            _write_json(folder / "send.json", entry["record"])  # cut off just before this
+        if not entry["tries"]:
+            return entry
+        before = dict(entry)
+        transcript = transcript or entry.get("transcript")
+        if transcript:
+            if transcript != entry.get("transcript"):
+                entry.update(transcript=transcript, scanned=0)
+            delivered, queued, limit, entry["scanned"] = _find_in(transcript, entry["ref"],
+                                                                  entry.get("scanned", 0))
+            if delivered:
+                (folder / "delivered").touch()
+                self.mark_read(folder)
+                path.unlink(missing_ok=True)
+                return None
+            if queued and entry["state"] == "taken":
+                entry["enqueued"] = True  # Claude holds it: it must not be sent again
+            if limit:
+                entry["limit"] = True
+        if entry["state"] == "taken":
+            if entry.get("enqueued"):
+                # What Claude holds is lost with its process.
+                if "claude" in entry and process_born(entry["claude"]) != entry.get("born"):
+                    entry["state"] = "waiting"
+                    entry.pop("enqueued")
+                    entry.pop("limit", None)
+            elif not _fresh(entry.get("taken", 0), RECEIVE_SECONDS):
+                entry["state"] = "waiting"
+        if entry != before:
+            _write_json(path, entry)
+        return entry
+
+    def settle(self) -> None:
+        """Looks for proof of what was taken, and puts back what has waited too long for it."""
+        if not self.line():
+            return
+        with self._only_one("line.lock"):
+            for path, entry in self.line():
+                record = _read_object(self._session(entry["session"]))
+                self._settle(path, entry, record.get("transcript"))
+
+    def take(self, session_id: str, token: str, armed: float, busy: bool = False) -> dict | None:
+        """The next send for the session, now marked as taken by this waiter, or None. One at a time:
+        nothing is taken while an earlier one may still be on its way. While the session is busy
+        nothing is taken, but proof is still looked for."""
+        if not any(entry["session"] == session_id for _, entry in self.line()):
+            return None
+        with self._only_one("line.lock"):
+            record = _read_object(self._session(session_id))
+            if record.get("waiter") != token:
+                return None
+            mine = []
+            for path, entry in self.line():
+                if entry["session"] == session_id:
+                    entry = self._settle(path, entry, record.get("transcript"))
+                    if entry:
+                        mine.append((path, entry))
+            if busy or any(entry["state"] == "taken" for _, entry in mine):
+                return None
+            path, entry = next((each for each in mine if each[1]["tries"] < MOST_TRIES
+                                and _fresh(each[1]["queued"] / 1e9, OLD_SECONDS)), (None, None))
+            if entry is None:
+                return None
+            if entry["tries"]:
+                if _fresh(armed, ARMED_SECONDS):
+                    return None
+                if entry["tries"] >= SOON_TRIES and _fresh(entry.get("taken", 0), LATER_SECONDS):
+                    return None
+            else:  # proof can only come after this
+                transcript = record.get("transcript")
+                with contextlib.suppress(OSError, TypeError):
+                    entry.update(transcript=transcript, scanned=os.path.getsize(transcript))
+            entry.update(state="taken", taken=time.time(), tries=entry["tries"] + 1,
+                         claude=record.get("claude"), born=record.get("born"))
+            _write_json(path, entry)
+            return entry
+
+    def _states(self, unattended: set[str]) -> list[tuple[dict, str]]:
+        """Each entry of the line, with how far it got: "waiting" for its turn, "sent", "held" (Claude
+        keeps it for the person's next prompt), "missed" (not picked up, back in the line), or "old"
+        (waiting for the person). `unattended` are sessions that are idle with no waiter, which pick
+        nothing up by themselves."""
+        entries = [entry for _, entry in self.line()]
+        holding = {entry["session"] for entry in entries if entry["state"] == "taken"}
+        found = []
+        for entry in entries:
+            if entry["state"] == "taken":
+                held = entry.get("enqueued") and (
+                    entry.get("limit") or not _fresh(entry.get("taken", 0), RECEIVE_SECONDS))
+                state = "held" if held else "sent"
+            elif not _fresh(entry["queued"] / 1e9, OLD_SECONDS):
+                state = "old"
+            elif entry["tries"] or (entry["session"] in unattended and entry["session"] not in holding
+                                    and not _fresh(entry["queued"] / 1e9, RECEIVE_SECONDS)):
+                state = "missed"
+            else:
+                state = "waiting"
+            found.append((entry, state))
+        return found
+
+    def delivery(self, sketch_id: str, unattended: set[str] = frozenset()) -> dict[str, dict]:
+        """How far each send of the sketch to a Claude session got, by send number: as _states,
+        or "delivered" or "cancelled"."""
+        found = {}
+        for number, folder, send in self.sends(sketch_id):
+            for state in ("delivered", "cancelled"):
+                if send.get("session") and (folder / state).exists():
+                    found[str(number)] = {"state": state, "session": send["session"]}
+        for entry, state in self._states(unattended):
+            if entry["sketch"] == sketch_id and str(entry["send"]) not in found:
+                found[str(entry["send"])] = {"state": state, "session": entry["session"]}
+        return found
+
+    def waiting_sends(self, unattended: set[str] = frozenset()) -> list[dict]:
+        """Every send still in the line, of all sketches, oldest first."""
+        return [{"sketch": entry["sketch"], "send": entry["send"], "title": str(entry.get("title", "")),
+                 "session": entry["session"], "state": state}
+                for entry, state in self._states(unattended)
+                if (self.send_folder(entry) / "send.json").is_file()]
+
+    def _drop_from_line(self, path: Path, entry: dict) -> None:
+        with contextlib.suppress(FileNotFoundError):  # its Sent folder may be gone
+            (self.send_folder(entry) / "cancelled").touch()
+        _retry(lambda: path.unlink(missing_ok=True))
+
+    def cancel(self, sketch_id: str, number: int) -> None:
+        """Takes a send out of the line. What Claude already holds cannot be taken back."""
+        if not self.line():
+            return
+        with self._only_one("line.lock"):
+            for path, entry in self.line():
+                if (entry["sketch"], entry["send"]) == (sketch_id, number):
+                    self._drop_from_line(path, entry)
+
+    def send_again(self, sketch_id: str, number: int) -> None:
+        """The person's word that a send which waited too long is still wanted."""
+        with self._only_one("line.lock"):
+            for path, entry in self.line():
+                if (entry["sketch"], entry["send"]) == (sketch_id, number) and entry["state"] == "waiting":
+                    _write_json(path, {**entry, "queued": time.time_ns(), "tries": 0})
+
+    def clear_line(self) -> None:
+        if not self.line():
+            return
+        with self._only_one("line.lock"):
+            for path, entry in self.line():
+                self._drop_from_line(path, entry)
 
     def send(self, sketch_id: str, body: dict) -> dict:
         target, listener = body.get("target"), body.get("listener")
@@ -1691,6 +2031,11 @@ class Store:
             raise StoreError("'target' must be 'new' or 'this'")
         if listener is not None:
             check_id(listener)
+        session = body.get("session")
+        if session is not None:
+            check_id(session)
+            if listener is not None or target != "this":
+                raise StoreError("A send to a Claude session names no listener, and its target is 'this'")
         if choice is not None and not isinstance(choice, str):
             raise StoreError("'choice' must be text or null")
         if not isinstance(notes, str):
@@ -1698,12 +2043,12 @@ class Store:
         if not isinstance(pages, list):
             raise StoreError("'pages' must be a list")
         try:
-            return self._send(sketch_id, target, listener, choice, notes, pages)
+            return self._send(sketch_id, target, listener, choice, notes, pages, session)
         except OSError as problem:
             raise StoreError(f"It could not be saved to be sent: {_why(problem)}", 507) from None
 
     def _send(self, sketch_id: str, target: str, listener: str | None, choice: str | None,
-              notes: str, pages: list) -> dict:
+              notes: str, pages: list, session: str | None) -> dict:
         with self.lock:
             path = self.find(sketch_id)
             sketch, stamp, pictures = read_file(path)
@@ -1777,18 +2122,81 @@ class Store:
                 except (OSError, StoreError):  # the answer is sent all the same
                     answered_now = False
                     sketch["revision"] -= 1
-            _write_json(folder / "send.json", {
-                "send": number, "target": target, "listener": listener, "choice": choice,
-                "notes": notes, "pages": listed, "sent": now()})
+            record = {"send": number, "target": target, "listener": listener, "choice": choice,
+                      "notes": notes, "pages": listed, "sent": now()}
+            if session:
+                record.update(session=session, ref=f"ASC-{secrets.token_hex(8)}")
+            if session:  # first: a crash between the two then loses nothing
+                self.queue(session, sketch_id, sketch["title"], record)
+            _write_json(folder / "send.json", record)
         # A listener that was just killed still looks live, so only the read marker counts.
         # Waited for outside the lock.
         deadline = time.monotonic() + (READ_SECONDS if listener in live else 0)
         while not self.is_read(folder) and time.monotonic() < deadline:
             time.sleep(0.1)
-        return {"send": number, "delivered": self.is_read(folder), "revision": sketch["revision"],
+        return {"send": number, "delivered": self.is_read(folder), "queued": bool(session),
+                "revision": sketch["revision"],
                 "answered_now": answered_now, "stamp": stamp, "at": _place(path),
                 "paste": f"I drew on a sketch for you. Read this file and the pictures beside it, "
                          f"then do what it asks: {brief}"}
+
+
+def process_born(pid: object) -> float | None:
+    """When the running process with this ID was started, which tells it from a later one with the
+    same ID. None if none runs."""
+    if type(pid) is not int or not 0 < pid < 2**32:
+        return None
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return None
+        return 0.0
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x1000 | 0x00100000, False, pid)  # QUERY_LIMITED, SYNCHRONIZE
+    if not handle:
+        return None
+    try:
+        times = (ctypes.c_uint64 * 4)()
+        if (kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0) == 0
+                or not kernel32.GetProcessTimes(ctypes.c_void_p(handle), *(ctypes.byref(times, n * 8)
+                                                                           for n in range(4)))):
+            return None
+        return times[0] / 1e7 - 11644473600  # from 1601 to 1970
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def _find_in(path: str, ref: str, start: int) -> tuple[bool, bool, bool, int]:
+    """(delivered, enqueued, at the wake limit, where to look from next time), from the transcript's
+    rows at or after `start` that hold the reference. A `queue-operation` row is Claude keeping the
+    message; a row of another type is Claude having it. The format is Claude's own, so a row that
+    cannot be read, or has no type, proves nothing."""
+    wanted = ref.encode("ascii", "replace")
+    enqueued = limit = False
+    at = start
+    try:
+        with open(path, "rb") as file:
+            end = file.seek(0, os.SEEK_END)
+            at = file.seek(start if 0 <= start <= end else 0)
+            while row := file.readline(MOST_ROW):
+                if not row.endswith(b"\n") and len(row) < MOST_ROW:
+                    break  # still being written
+                if wanted in row:
+                    try:
+                        found = json.loads(row.decode("utf-8"))
+                    except (ValueError, RecursionError):
+                        found = None
+                    kind = found.get("type") if isinstance(found, dict) else None
+                    if kind == "queue-operation":
+                        enqueued, limit = True, limit or WAKE_LIMIT in row
+                    elif isinstance(kind, str):
+                        return True, enqueued, limit, at
+                at = file.tell()
+    except OSError:
+        pass
+    return False, enqueued, limit, at
 
 
 def _one_line(value: str) -> str:
@@ -1801,10 +2209,14 @@ def _quoted(value: str) -> list[str]:
 
 
 def _pin_line(pin: dict) -> str:
+    """One number, on one line. Its text comes after the number, so it can start no line."""
     at = f"({pin['x']}, {pin['y']})"
-    if "x2" not in pin:
-        return f"- {pin['number']}: at {at}"
-    return f"- {pin['number']}: points to ({pin['x2']}, {pin['y2']}), number at {at}"
+    where = f"at {at}" if "x2" not in pin else f"points to ({pin['x2']}, {pin['y2']}), number at {at}"
+    text = _one_line(pin_text(pin.get("text", "")))
+    if not text:
+        return f"- {pin['number']}: (no text) {where}"
+    stop = "" if text[-1] in ".!?:;," else "."
+    return f"- {pin['number']}: {text}{stop} {where[0].upper()}{where[1:]}"
 
 
 def _labels(strip: list[dict], pages: list[dict]) -> tuple[list[str], list[str]]:
@@ -1845,9 +2257,9 @@ def _brief(sketch: dict, target: str, choice: str | None, notes: str,
             lines += ["Answers your capture request:" if asked_here else
                       "This request came with the file. It asked for this capture:",
                       *_quoted(page["capture"])]
-        lines += ["Note:", *_quoted(page["note"])] if page["note"].strip() else ["No note"]
         if page.get("pins"):
-            lines += [f"Picture size: {page['size']}", "Pins:", *map(_pin_line, page["pins"])]
+            lines += [f"Picture size: {page['size']}", "Numbers:", *map(_pin_line, page["pins"])]
+        lines += ["Note:", *_quoted(page["note"])] if page["note"].strip() else ["No note"]
         if not page["marked"]:
             lines.append("No drawing on this page")
         if "drawn" in page:
@@ -1858,4 +2270,4 @@ def _brief(sketch: dict, target: str, choice: str | None, notes: str,
     if left:
         lines += ["", f"Not sent: {', '.join(left)}"]
     lines += ["", "## Overall note", *(_quoted(notes) if notes.strip() else ["(none)"])]
-    return "\n".join(lines) + "\n"
+    return plain("\n".join(lines) + "\n")

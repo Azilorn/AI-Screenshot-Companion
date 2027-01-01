@@ -11,6 +11,16 @@ import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+
+# Claude Code's hook runs all day in every open session: it loads only what it needs, and no
+# argument may make it print or exit with anything but 0 and 2.
+if __name__ == "__main__" and (sys.argv[1:3] == ["--version", "claude-hook"]
+                               or sys.argv[1:2] == ["claude-hook"]):
+    import claude
+
+    sys.exit(claude.hook())
+
+import claude
 import control
 import store
 
@@ -98,11 +108,14 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     commands.add_parser("open").add_argument("id", nargs="?", metavar="ID or path")
     commands.add_parser("close")
     commands.add_parser("status")
+    commands.add_parser("claude-hook", help="for Claude Code's hooks, once connected in the window")
+    commands.add_parser("disconnect", help="take the hooks out of Claude Code's settings")
     commands.add_parser("list")
     commands.add_parser("read").add_argument("id")
     commands.add_parser("folder", help="show the data folder")
     command = commands.add_parser("shutdown", help="close the window and end every wait, for an update")
     command.add_argument("--check", action="store_true", help="only say whether there is anything to close")
+    command.add_argument("--done", action="store_true", help="the update is over: sessions may join again")
     command = commands.add_parser("remove-data", help="move sketches to the Recycle Bin")
     command.add_argument("--yes", action="store_true")
     return parser.parse_args(argv)
@@ -126,12 +139,18 @@ def run(args: argparse.Namespace, sketches: store.Store) -> int:
         print(control.open_window(sketches, store.port(), sketch_id))
     elif args.command == "close":
         print(control.close_window(sketches, store.port()))
+    elif args.command == "disconnect":
+        print(claude.disconnect(sketches))
+    elif args.command == "claude-hook":
+        return claude.hook()
     elif args.command == "status":
         print(control.status_line(sketches, store.port()))
     elif args.command == "folder":
         print(f"Data folder: {sketches.root}")
     elif args.command == "shutdown":
-        if args.check:
+        if args.done:
+            sketches.close_to_hooks(False)
+        elif args.check:
             print("In use" if control.in_use(sketches) else "Not in use")
         else:
             print(control.shutdown(sketches))
@@ -168,6 +187,10 @@ def main(argv: list[str] | None = None) -> int:
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     # A stopped background task must still remove its listener file.
     signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
+    # Never exit 2 for no arguments: a Claude Code too old for a hook's `args` would run it so.
+    if not (sys.argv[1:] if argv is None else argv):
+        print("Add --help to see the commands.")
+        return 0
     try:
         args = parse(argv)
         sketches = store.Store()

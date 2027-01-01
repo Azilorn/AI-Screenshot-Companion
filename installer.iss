@@ -189,7 +189,8 @@ begin
   if not WizardSilent and ProgramRuns(CliPath)
     and not (RunCli('shutdown --check', Output) and (Pos('Not in use', Output) = 1)) then
     if SuppressibleMsgBox('{#AppName} will be saved and closed to update it, and sessions waiting '
-      + 'for a sketch will stop waiting.', mbConfirmation, MB_OKCANCEL, IDOK) <> IDOK then
+      + 'for a sketch will stop waiting. Connected Claude sessions join again at their next reply.',
+      mbConfirmation, MB_OKCANCEL, IDOK) <> IDOK then
       Result := 'The update was cancelled, so nothing was closed or changed.';
   if Result = '' then
     Result := ShutDown(CliPath, '{#AppName}');
@@ -210,10 +211,16 @@ end;
 // Windows Settings > Apps runs UninstallString. /SILENT leaves out Inno's own question, and
 // /ASK brings up the program's own window in its place. QuietUninstallString stays without /ASK.
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Output: String;
 begin
   if CurStep = ssPostInstall then
+  begin
     RegWriteStringValue(HKCU, '{#UninstallKey}', 'UninstallString',
       '"' + ExpandConstant('{uninstallexe}') + '" /SILENT /ASK');
+    // The files are in place, so connected Claude sessions may join again.
+    RunCli('shutdown --done', Output);
+  end;
 end;
 
 function Asked: Boolean;
@@ -295,6 +302,41 @@ begin
   end;
 end;
 
+// A program that cannot be started cannot take its hooks out: say that they stay, and how to go on.
+procedure SayHooksStay;
+var
+  Folder: String;
+  Held: AnsiString;
+begin
+  Folder := GetEnv('CLAUDE_CONFIG_DIR');
+  if Folder = '' then
+    Folder := GetEnv('USERPROFILE') + '\.claude';
+  if LoadStringFromFile(Folder + '\settings.json', Held) and (Pos('{#CliExe}', String(Held)) > 0) then
+    SuppressibleMsgBox('{#AppName} cannot be started, so it cannot take its hooks out of Claude Code''s '
+      + 'settings. They stay in ' + Folder + '\settings.json.' + #13#10#13#10 + 'To remove them, open that '
+      + 'file and, under "hooks", delete the entries of SessionStart, Stop and SessionEnd whose "command" '
+      + 'ends in {#CliExe}. Or install {#AppName} again and uninstall it.', mbInformation, MB_OK, IDOK);
+end;
+
+// Takes the hooks out of Claude Code's settings, so that no session runs a program that is gone.
+// Closed once more after, as a session may have started a wait in between.
+procedure Disconnect;
+var
+  Output: String;
+  Code: Integer;
+begin
+  if not ProgramRuns(CliPath) then
+  begin
+    SayHooksStay;
+    Exit;
+  end;
+  if not RunCli('disconnect', Output) then
+    SuppressibleMsgBox('{#AppName} could not take its hooks out of Claude Code''s settings. It is still '
+      + 'being removed: delete the entries that run {#CliExe} yourself.' + #13#10#13#10 + Output,
+      mbError, MB_OK, IDOK);
+  RunAt(CliPath, 'shutdown', Code, Output);
+end;
+
 // Asks first; only then closes the program, straight before the removal.
 function InitializeUninstall: Boolean;
 var
@@ -313,7 +355,9 @@ begin
   begin
     Why := ShutDown(CliPath, '{#AppName}');
     Result := Why = '';
-    if not Result then
+    if Result then
+      Disconnect
+    else
       SuppressibleMsgBox(Why, mbError, MB_OK, IDOK);
   end;
 end;

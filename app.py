@@ -20,6 +20,7 @@ import webbrowser
 
 sys.dont_write_bytecode = True
 import capture
+import claude
 import control
 import server
 import store
@@ -180,7 +181,10 @@ class Window:
         # Capturing and picking a file exist only here, never as a route or a command. Nothing is
         # offered to pages another process serves, which could be anybody's.
         if own_pages:
-            self.window.expose(self.capture_list, self.capture_take, self.open_sketch, self.save_copy)
+            self.window.expose(self.capture_list, self.capture_take, self.open_sketch, self.save_copy,
+                               self.claude_state, self.claude_connect, self.claude_disconnect,
+                               self.claude_poll, self.claude_send, self.claude_cancel,
+                               self.claude_send_again)
 
     # ---- the page's bridge, each on a thread of its own
 
@@ -232,6 +236,66 @@ class Window:
             return {"file": str(self.sketches.save_copy(path, work, data))}
 
         return self.answer(token, saved)
+
+    # Only here, as capturing is: an AI cannot connect itself.
+    def claude_state(self, token: str) -> dict:
+        """The settings file, what Connect would add to it, and whether it is there."""
+        return self.answer(token, claude.settings_state)
+
+    def claude_connect(self, token: str, stamp: str) -> dict:
+        """Adds the hooks, if the file is still the one that was shown."""
+        def connect() -> dict:
+            claude.change_settings(True, str(stamp))
+            self.sketches.close_to_hooks(False)
+            return claude.settings_state()
+
+        return self.answer(token, connect)
+
+    def claude_disconnect(self, token: str) -> dict:
+        def disconnect() -> dict:
+            claude.disconnect(self.sketches)
+            return claude.settings_state()
+
+        return self.answer(token, disconnect)
+
+    # Sessions are listed and sent to only here, never by a route: the message a session gets says
+    # that the person pressed Send.
+    def claude_poll(self, token: str, sketch_id: str | None) -> dict:
+        """The open sessions, how far the sketch's sends got, every send still in the line, and which
+        sessions took another's place at a /clear."""
+        def polled() -> dict:
+            self.sketches.settle()
+            sessions = claude.open_sessions(self.sketches)
+            idle = claude.unattended(sessions)
+            return {"sessions": sessions,
+                    "sends": self.sketches.delivery(store.check_id(sketch_id), idle) if sketch_id else {},
+                    "line": self.sketches.waiting_sends(idle), "moved": self.sketches.moved_sessions()}
+
+        return self.answer(token, polled)
+
+    def claude_send(self, token: str, sketch_id: str, body: dict) -> dict:
+        def sent() -> dict:
+            if not isinstance(body, dict) or not any(
+                    each["id"] == body.get("session") and each["joined"]
+                    for each in claude.open_sessions(self.sketches)):
+                raise store.StoreError("That Claude session has closed, or has not joined yet", 409)
+            return self.sketches.send(store.check_id(sketch_id), body)
+
+        return self.answer(token, sent)
+
+    def claude_cancel(self, token: str, sketch_id: str, number: int) -> dict:
+        def cancelled() -> dict:
+            self.sketches.cancel(store.check_id(sketch_id), number)
+            return {}
+
+        return self.answer(token, cancelled)
+
+    def claude_send_again(self, token: str, sketch_id: str, number: int) -> dict:
+        def again() -> dict:
+            self.sketches.send_again(store.check_id(sketch_id), number)
+            return {}
+
+        return self.answer(token, again)
 
     def capture_list(self, token: str) -> dict:
         """The windows and screens that can be captured."""
@@ -503,6 +567,7 @@ def run(sketches: store.Store, port: int, sketch_id: str | None) -> int:
         servers.append(server.SketchServer(("127.0.0.1", 0), sketches, app=window))
         # Before the page can ask. It shows how far this is while the window is up.
         sketches.convert_in_background(window.converted)
+        sketches.close_to_hooks(False)  # an update that closed them is over
         for each in servers:
             threading.Thread(target=each.serve_forever, daemon=True).start()
             serving.append(each)

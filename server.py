@@ -259,7 +259,11 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.checked_body(tuple(store.IMAGE_TYPES.values()))
                 self.send_json({"image": sketches.add_image(sketch_id, data)})
             case ["api", "sketches", sketch_id, "send"]:
-                self.send_json(sketches.send(sketch_id, self.json_body()))
+                body = self.json_body()
+                # Any program here can call a route, and the message says the person pressed Send.
+                if body.get("session") is not None:
+                    raise store.StoreError("Only the window sends to a Claude session", 403)
+                self.send_json(sketches.send(sketch_id, body))
             case _:
                 self.checked_body(("application/json",))
                 raise store.StoreError("Not found", 404)

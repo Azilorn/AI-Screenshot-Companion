@@ -135,21 +135,26 @@
       </section>
       <section id="send-section">
         <h2>Send</h2>
+        <div id="numbers-part" hidden>
+          <h3 id="numbers-title">Numbers on the screenshot</h3>
+          <ul id="numbers" aria-labelledby="numbers-title"></ul>
+        </div>
         <label id="page-note-label" for="page-note">Note for the screenshot</label>
         <textarea id="page-note" rows="4" maxlength="20000" placeholder="What about this screenshot?"></textarea>
         <label for="notes">Overall note</label>
         <textarea id="notes" rows="3" placeholder="What should your AI know?"></textarea>
-        <fieldset>
-          <legend>Send to</legend>
-          <label><input type="radio" name="target" value="new"> New session</label>
-          <label><input type="radio" name="target" value="this"> This session</label>
-        </fieldset>
-        <div id="listener-info"></div>
-        <select id="listeners" aria-label="Listening session" hidden></select>
+        <label for="send-to">Send to</label>
+        <select id="send-to"></select>
+        <div id="send-info" role="status" aria-live="polite"></div>
+        <button id="btn-claude" hidden>Connect to Claude</button>
         <p class="hint">What you send goes to the AI you use.</p>
         <button id="btn-send" class="primary">Send this one</button>
         <button id="btn-send-ticked" class="primary">Send ticked (0)</button>
         <div id="send-result" role="status" aria-live="polite"></div>
+        <div id="line-part" hidden>
+          <h3 id="line-title">Waiting to be delivered</h3>
+          <ul id="line" aria-labelledby="line-title"></ul>
+        </div>
         <div id="paste-box" hidden>
           <textarea id="paste-line" readonly rows="3" aria-label="Line to paste into a new session with your AI"></textarea>
           <button id="btn-paste-copy">Copy line</button>
@@ -213,6 +218,18 @@
     <p id="dlg-ask-text"></p>
     <input id="dlg-ask-input" type="text" maxlength="80" aria-label="Name" hidden>
     <div id="dlg-ask-actions" class="actions"></div>
+  </dialog>
+
+  <dialog id="dlg-claude">
+    <h2 id="claude-title">Connect to Claude</h2>
+    <p id="claude-text"></p>
+    <pre id="claude-addition" tabindex="0" aria-label="What is added to the file"></pre>
+    <div id="claude-error" class="error" role="alert"></div>
+    <div class="actions">
+      <span class="grow"></span>
+      <button id="btn-claude-cancel">Cancel</button>
+      <button id="btn-claude-do" class="primary">Connect</button>
+    </div>
   </dialog>
 
   <dialog id="dlg-picture">

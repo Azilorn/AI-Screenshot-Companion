@@ -9,7 +9,7 @@ from PyInstaller.utils.win32.versioninfo import (FixedFileInfo, StringFileInfo, 
 SOURCE = Path(SPECPATH)
 VERSION = (SOURCE / "VERSION").read_text(encoding="utf-8").strip()
 NUMBERS = tuple((list(map(int, VERSION.split("."))) + [0, 0, 0])[:4])
-DATA = [(str(SOURCE / name), ".") for name in ("index.html", "app.js", "style.css", "VERSION")]
+DATA = [(str(SOURCE / name), ".") for name in ("index.html", "app.js", "style.css", "VERSION", "companion.ico")]
 TEST = bool(os.environ.get("ASC_TEST"))  # set by build.py --test
 if TEST:
     DATA.append((str(SOURCE / "build" / "test-variant"), "."))  # store.TEST looks for it

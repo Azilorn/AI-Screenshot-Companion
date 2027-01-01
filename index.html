@@ -43,6 +43,8 @@
         <svg viewBox="0 0 24 24"><path d="M4 12l7-7 8 8-7 7zM4 12h15M9 3l4 4M20 16c2 3 1 4 0 4s-2-1 0-4"/></svg></button>
       <button class="tool" data-tool="pick" title="Pick a color from the picture (I)" aria-label="Pick a color from the picture (I)">
         <svg viewBox="0 0 24 24"><path d="M4 20l1-3 8-8 3 3-8 8zM12 6l6 6M14 8l3-4 3 3-4 3"/></svg></button>
+      <button class="tool" data-tool="hide" title="Hide (R): paint over what must not be sent" aria-label="Hide (R): paint over what must not be sent">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16v10H4z"/><path d="M7 7l-3 3M13 7l-9 9M19 7l-9 10M20 12l-5 5"/></svg></button>
       <hr>
       <button class="tool" data-tool="line" title="Line (L)" aria-label="Line (L)">
         <svg viewBox="0 0 24 24"><path d="M5 19L19 5"/></svg></button>
@@ -98,6 +100,7 @@
           <option value="both">Outline and fill</option>
         </select></label>
         <label id="tolerance-label" hidden>Tolerance <input id="tolerance" type="range" min="0" max="128" value="32"><output id="tolerance-value">32</output></label>
+        <span id="hide-hint" class="hint" hidden></span>
         <div id="picker" hidden>
           <div id="sv" tabindex="0" role="slider" aria-label="Saturation and brightness, use arrow keys" aria-valuetext=""><div class="thumb"></div></div>
           <div id="hue" tabindex="0" role="slider" aria-label="Hue, use arrow keys" aria-valuemin="0" aria-valuemax="360"><div class="thumb"></div></div>
@@ -120,6 +123,7 @@
         <span id="status-selection"></span>
         <span id="status-page"></span>
         <span id="status-hint" class="grow"></span>
+        <button id="btn-options" type="button">Options</button>
         <label title="Interface size (Ctrl+plus, Ctrl+minus, Ctrl+0)">Interface <select id="ui-size"></select></label>
         <label>Zoom <input id="zoom" type="range" min="0" max="100" aria-label="Zoom"><output id="zoom-value"></output></label>
       </div>
@@ -227,6 +231,31 @@
       <span class="grow"></span>
       <button id="btn-capture-cancel">Cancel</button>
       <button id="btn-capture-use" class="primary" hidden disabled>Add area</button>
+    </div>
+  </dialog>
+
+  <dialog id="dlg-options">
+    <h2>Options</h2>
+    <div id="opt-window" hidden>
+      <label class="check"><input type="checkbox" id="opt-shortcut-on"> Capture from any program with a shortcut</label>
+      <div class="keys">
+        <label class="check"><input type="checkbox" id="opt-Ctrl"> Ctrl</label>
+        <label class="check"><input type="checkbox" id="opt-Shift"> Shift</label>
+        <label class="check"><input type="checkbox" id="opt-Alt"> Alt</label>
+        <select id="opt-key" aria-label="Key of the shortcut"></select>
+        <button id="opt-use" type="button" disabled>Use this shortcut</button>
+      </div>
+      <p id="opt-error" class="error" role="alert"></p>
+      <label class="check"><input type="checkbox" id="opt-keep"> Keep running by the clock when the window is closed</label>
+      <p class="hint">The shortcut then works at any time. To quit, right-click the icon by the clock and choose Quit.</p>
+      <label class="check"><input type="checkbox" id="opt-startup"> Start with Windows</label>
+      <hr>
+    </div>
+    <label class="check"><input type="checkbox" id="opt-closeups" aria-describedby="closeups-info"> Add close-ups</label>
+    <p id="closeups-info" class="hint">Your AI sees a large screenshot made smaller. With this, a close-up at full size goes along for each number, so that small text can be read.</p>
+    <div class="actions">
+      <span class="grow"></span>
+      <button id="btn-options-close" class="primary">Done</button>
     </div>
   </dialog>
 

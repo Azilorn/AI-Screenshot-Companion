@@ -15,7 +15,8 @@ Say this in your own words before downloading:
 - The code was written by AI and has had no independent human review or security audit.
 - The installer is not signed, so Windows may warn about an unknown publisher.
 - It installs for their user only, without administrator rights, and comes with no warranty.
-- It can capture windows and screens, only when they press Capture.
+- It can capture windows and screens, only when they press Capture or its shortcut (Ctrl+Shift+Print Screen).
+- Closing its window leaves it running by the clock, so that the shortcut works; Options turns that off, and Quit on the icon ends it. It starts with Windows only if they tick that.
 - Pictures and notes they send will be read by you, so your provider's terms and privacy policy apply.
 - It can start a Claude session when they press Send. With **Show it in the Claude app** ticked that turns on Claude's Remote Control, and Anthropic then stores the session's transcript ([details](https://code.claude.com/docs/en/remote-control.md#connection-and-security)).
 - If they connect it to Claude Code (step 7), their Claude settings file gets hooks, and each open session runs a small waiting process. One hook runs before each prompt: it only looks for the program's own reference, and stores nothing of prompts.

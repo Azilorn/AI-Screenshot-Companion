@@ -10,7 +10,9 @@ It is a Windows desktop program. It captures **any program on your screen**, and
 
 ## What it does
 
-- **Capture any program.** Pick an open window, take a whole screen, or freeze the screen and drag around an area. A short delay gives you time to open a menu.
+- **Capture any program.** Press **Ctrl+Shift+Print Screen** wherever you are, then drag an area, click a window, or press Enter for the whole screen: it is ready to mark up. Or use the **Capture** button, with a short delay to open a menu first.
+- **Hide what must not be sent.** The Hide tool paints over pixels for good, in every picture of that screenshot.
+- **Close-ups.** With a large screenshot, a piece at full size goes along for each number, so your AI can read small text.
 - **Numbered pins with arrows.** Click for a number, or drag to point a dotted arrow at the exact spot, and type what you mean by it. Hold **Shift** to end in a box, or **Ctrl** to end in a circle, around the part you mean, in three clicks: the number, then the box's first corner or the circle's center, then its size. Then type the text, and move or resize it by its handles. Your AI gets each number's text and the pixel it points to, or the area it surrounds.
 - **Send to an open Claude Code session**, as often as you like, and see that it was delivered.
 - **Start a new Claude session from Send**, in the project you pick and with the name you type. With Claude Code for the terminal it starts by itself.
@@ -57,6 +59,18 @@ Read https://raw.githubusercontent.com/Azilorn/AI-Screenshot-Companion/main/AI-S
 3. Draw, drop pins and write a note for each screenshot.
 4. Press **Send this one** or **Send ticked**.
 
+### By the clock
+Closing the window saves, then leaves the program running by the clock, so that the shortcut works at any time. Click its icon to open it. **To quit, right-click the icon and choose Quit.** Waiting like this it uses about 130 MB of memory, as much as with the window open, most of it the WebView2 browser that shows the page. **Options** (bottom of the window) changes the shortcut, turns staying by the clock off (closing then quits), and has **Start with Windows**, off until you tick it.
+
+### Hide
+Choose **Hide** (R) and drag over a password, a name or anything else. **A box or a fill drawn over something does not hide it**: the original screenshot is sent too. Only Hide removes the pixels.
+
+- Undo works until the sketch is closed (closing the window counts). Then it is final.
+- Your own drawing, text and numbers stay, so do not write a secret there yourself.
+- It works on one screenshot at a time. If another screenshot uses the same picture, you are told, and you hide it there too.
+- If the screenshot was sent before **from this sketch**, you are offered to remove its pictures from the program's Sent folder. Sends of the same picture from other sketches stay. What your AI has already seen cannot be taken back.
+- It cannot reach copies made elsewhere: files you copied or exported, your clipboard, earlier versions kept by OneDrive or a backup, and for a sketch from version 1 the originals in `Old format`.
+
 **Open** finds your earlier sketches. They are in `Documents\AI-Screenshot-Companion Files\Sketches`.
 
 Sending reaches your AI when it is waiting for you, which the skill sets up. If nothing is waiting, your work is saved and you get a line to paste into any AI chat that can read files on your PC. **Copy** works for chats that only take pasted pictures.
@@ -89,7 +103,7 @@ Some programs block screen capture, such as video players with protected films. 
 
 ## Update
 
-Run the newer installer. It saves and closes the program first, and keeps your sketches. Connected Claude sessions join again at their next reply. Before going back to an older version, disconnect first: older versions do not take all the hooks out, and with 2.0 each prompt in Claude gets a line `2.0.0` added to it.
+Run the newer installer. It saves and closes the program first, and keeps your sketches. Connected Claude sessions join again at their next reply. **Before going back to 2.3 or older, untick Start with Windows** in Options: they do not know how to start without a window. Also disconnect first: older versions do not take all the hooks out, and with 2.0 each prompt in Claude gets a line `2.0.0` added to it.
 
 **From version 1:** each sketch becomes a `.sketch` file the first time 2.0 starts. The originals are kept in `Documents\AI-Screenshot-Companion Files\Old format`. Delete that folder yourself once you are happy. The project screens feature of version 1 is gone: use **Capture**, or let your AI add picture files.
 
@@ -108,7 +122,7 @@ Open Windows **Settings > Apps > Installed apps**, find **AI-Screenshot-Companio
 - **Unsigned installer.** Windows cannot confirm who published it. Download it only from this repo's releases.
 - **Show it in the Claude app** turns on Claude's Remote Control. While it is connected, Anthropic stores the session's transcript (your messages, Claude's replies and what its tools did) so that other devices stay in step, and you can steer the session from them. Untick it if you do not want that; [what it sends](https://code.claude.com/docs/en/remote-control.md#connection-and-security) is Anthropic's to say.
 - **What you send goes to your AI.** The program has no account, tracking or upload of its own, and its local server only accepts connections from your PC, so other programs on your PC can use it too. When you press Send, your AI agent reads the pictures and notes, and its provider's terms and privacy policy apply. Do not send passwords, personal details or confidential work unless you are allowed to.
-- **Captures can show more than you meant,** such as a notification or a name in a window title. Look at each picture before you send it.
+- **Captures can show more than you meant,** such as a notification or a name in a window title. Look at each picture before you send it, and use Hide where needed.
 - **Sketch files from other people** can hold text that your AI will read. Open only files you trust, and check the notes before you send them on.
 - **AI makes mistakes.** Your agent can misread a drawing or a note. Check what it does.
 - **Not affiliated** with Anthropic, OpenAI, Microsoft or any other company named here.

@@ -4,6 +4,7 @@ screen is captured.
 python test_companion.py
 """
 
+import base64
 import contextlib
 import ctypes
 import errno
@@ -35,6 +36,7 @@ import capture
 import claude
 import companion
 import control
+import desktop
 import server
 import store
 
@@ -72,6 +74,22 @@ def never_claude(self, args, *rest, **options):
 real_popen, subprocess.Popen.__init__ = subprocess.Popen.__init__, never_claude
 # The two places of claude.py that tests stand in for, as they really are.
 real_spawn, real_claude_program = claude.spawn, claude.claude_program
+
+
+class ComputerTouched(BaseException):
+    """A test reached a real shortcut, icon by the clock, capture window over the screen or "Start
+    with Windows" entry. Not an Exception, so that nothing on the way catches it."""
+
+
+def never_touch(*args, **kwargs):
+    raise ComputerTouched(*args)
+
+
+# Where desktop.py changes the computer, as it really is, and refused for every test that does not
+# stand in for it.
+real_open_run_key = desktop.open_run_key
+desktop.register_hotkey = desktop.unregister_hotkey = desktop.shell_notify = never_touch
+desktop.show_overlay = desktop.open_run_key = never_touch
 
 
 def send_body(image: str, listener: str | None = None) -> dict:
@@ -415,10 +433,13 @@ class FakeWindow:
     def open(self, sketch_id: str | None) -> None:
         self.opened.append(sketch_id)
 
-    def close(self) -> None:
+    def close(self) -> dict:
         if self.fails:
             raise store.StoreError("Not saved", 409)
         self.closed = True
+        return {"closing": True}
+
+    end_by_command = close
 
 
 class WindowRoutesTest(Base):
@@ -1575,7 +1596,7 @@ class DoubleClickTest(FileBase):
         given, said = [], []
         with unittest.mock.patch.object(app, "set_dpi_aware"), \
                 unittest.mock.patch.object(app, "only_instance", lambda name: first), \
-                unittest.mock.patch.object(app, "run", lambda s, port, sketch_id: given.append(sketch_id) or 0), \
+                unittest.mock.patch.object(app, "run", lambda s, port, sketch_id, *rest: given.append(sketch_id) or 0), \
                 unittest.mock.patch.object(app, "hand_over",
                                            lambda s, port, sketch_id: given.append(sketch_id) or True), \
                 unittest.mock.patch.object(app, "message", said.append), \
@@ -2025,6 +2046,1143 @@ class NumberTextTest(Base):
             self.sketches.save(sketch_id, loaded)
             loaded = self.sketches.load(sketch_id)
             self.assertEqual(loaded["pages"][0]["layers"][1]["objects"][0].get("text"), kept)
+
+
+def png(shade: int) -> bytes:
+    """A picture of its own for each number."""
+    return PNG + bytes([shade])
+
+
+class HideTest(Base):
+    """What hiding rests on: a save that keeps no copy, and removing what was already sent."""
+
+    def paint(self, sketch_id: str, new: bytes, scrub: bool) -> str:
+        """Saves the sketch with its screenshot swapped for `new`, as the page does after Hide."""
+        made = self.sketches.load(sketch_id)
+        name = self.sketches.add_image(sketch_id, new)
+        made["pages"][0]["layers"][0]["image"] = name
+        self.sketches.save(sketch_id, {**made, "named": made["title"], "scrub": scrub})
+        return name
+
+    def waiting(self, sketch_id: str) -> list[str]:
+        return sorted(path.name for path in self.sketches._unsaved(sketch_id).glob("*"))
+
+    def everywhere(self, data: bytes) -> list[Path]:
+        """Every file of the data folder that holds the picture, inside sketch files too."""
+        found = []
+        for path in self.sketches.root.rglob("*"):
+            if not path.is_file():
+                continue
+            if path.suffix == store.SUFFIX:
+                with zipfile.ZipFile(path) as archive:
+                    found += [path for name in archive.namelist() if archive.read(name) == data]
+            elif path.read_bytes() == data:
+                found.append(path)
+        return found
+
+    def test_a_save_keeps_the_old_picture_unless_something_was_hidden(self) -> None:
+        sketch_id, image = self.new_sketch()
+        self.paint(sketch_id, png(1), scrub=False)
+        self.assertEqual(self.waiting(sketch_id), [image])  # as before: undo can bring it back
+        self.paint(sketch_id, png(2), scrub=True)
+        self.assertEqual(self.waiting(sketch_id), [])
+        self.assertEqual((self.everywhere(PNG), self.everywhere(png(1))), ([], []))
+
+    def test_pictures_that_were_only_on_their_way_go_too(self) -> None:
+        sketch_id, image = self.new_sketch()
+        self.sketches.add_image(sketch_id, png(9))  # a drawn picture that was uploaded to be sent
+        self.paint(sketch_id, png(1), scrub=True)
+        self.assertEqual((self.waiting(sketch_id), self.everywhere(PNG), self.everywhere(png(9))), ([], [], []))
+        with self.assertRaises(store.StoreError):  # a tab that still holds the old name cannot send it
+            self.sketches.send(sketch_id, send_body(image))
+
+    def test_a_picture_another_page_uses_stays(self) -> None:
+        made = self.sketches.create("Two", None, [("one", PNG), ("two", PNG)])
+        sketch_id, image = made["id"], made["pages"][0]["layers"][0]["image"]
+        self.paint(sketch_id, png(1), scrub=True)
+        pages = self.sketches.load(sketch_id)["pages"]
+        self.assertEqual(pages[1]["layers"][0]["image"], image)
+        self.assertEqual(self.sketches.picture(sketch_id, image), PNG)
+
+    def test_the_first_save_and_an_empty_one_scrub(self) -> None:
+        for body in ({"pages": [], "notes": ""}, {"pages": [], "notes": "n"}):
+            sketch_id = self.sketches.reserve()["id"]
+            self.sketches.add_image(sketch_id, PNG)
+            self.sketches.save(sketch_id, {"title": "T", "named": None, "revision": 0, "scrub": True, **body})
+            self.assertEqual(self.waiting(sketch_id), [])
+
+    def test_a_refused_save_takes_nothing_away(self) -> None:
+        sketch_id, image = self.new_sketch()
+        made = self.sketches.load(sketch_id)
+        self.sketches.save(sketch_id, made)  # another tab
+        self.sketches.add_image(sketch_id, png(1))
+        with self.assertRaises(store.StoreError):
+            self.sketches.save(sketch_id, {**made, "scrub": True})
+        self.assertEqual(self.waiting(sketch_id), [store.picture_name(png(1))])
+        self.assertEqual(self.sketches.picture(sketch_id, image), PNG)
+
+    def sent(self) -> tuple[str, str]:
+        made = self.sketches.create("Shop", None, [("shop", PNG), ("other", OTHER_PNG)])
+        sketch_id = made["id"]
+        first, second = (page["layers"][0]["image"] for page in made["pages"])
+        pages = [page_body(first, "shop", "the note stays", id="p1"), page_body(second, "other", id="p2")]
+        body = {"target": "new", "notes": "overall", "pages": pages}
+        self.sketches.send(sketch_id, body)
+        self.sketches.send(sketch_id, {**body, "pages": pages[1:]})
+        return sketch_id, first
+
+    def test_removing_what_was_sent_takes_only_that_page(self) -> None:
+        sketch_id, _ = self.sent()
+        elsewhere, _ = self.sent()  # another sketch's sends are never looked at
+        _, folder, _ = self.sketches.sends(sketch_id)[0]
+        self.assertEqual(self.sketches.sent_of(sketch_id, "p1"), [1])
+        self.assertEqual(self.sketches.sent_of(sketch_id, "p2"), [1, 2])
+        self.assertEqual(self.sketches.remove_sent(sketch_id, "p1"), [1])
+        self.assertEqual(sorted(path.name for path in folder.iterdir()),
+                         ["brief.md", "other-drawn.png", "other-original.png", "send.json"])
+        brief = self.sketches.brief(folder)
+        self.assertEqual(brief.count(store.REMOVED), 1)
+        self.assertNotIn("shop-", brief)
+        self.assertIn(str(folder / "other-drawn.png"), brief)
+        self.assertIn("the note stays", brief)
+        record = self.sketches.sends(sketch_id)[0][2]
+        self.assertTrue(record["pages"][0]["removed"])
+        self.assertNotIn("drawn", record["pages"][0])
+        self.assertIn("drawn", record["pages"][1])
+        self.assertEqual(self.sketches.sent_of(sketch_id, "p1"), [])
+        self.assertEqual(self.sketches.remove_sent(sketch_id, "p1"), [])
+        self.assertEqual(self.sketches.sent_of(elsewhere, "p1"), [1])
+
+    def test_a_send_json_cannot_name_other_files(self) -> None:
+        sketch_id, _ = self.sent()
+        _, folder, record = self.sketches.sends(sketch_id)[0]
+        outside = self.folder / "keep.png"
+        outside.write_bytes(PNG)
+        record["pages"][0].update(drawn=str(outside), original="..\\..\\keep.png",
+                                  closeups=[{"file": "../send.json"}, {"file": "brief.md"}])
+        (folder / "send.json").write_text(json.dumps(record))
+        self.assertEqual(self.sketches.remove_sent(sketch_id, "p1"), [])
+        self.assertTrue(outside.exists() and (folder / "brief.md").exists())
+
+    def test_the_routes(self) -> None:
+        sketch_id, _ = self.sent()
+        made = server.SketchServer(("127.0.0.1", 0), self.sketches)
+        threading.Thread(target=made.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(made.server_close)
+        self.addCleanup(made.shutdown)
+        port = made.server_address[1]
+        path = f"/api/sketches/{sketch_id}/sent/p1"
+        self.assertEqual(control.request(port, "GET", path), (200, {"sends": [1]}))
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(connection.close)
+        connection.request("POST", path + "/remove", b"{}",
+                           {"Content-Type": "application/json", "Origin": "http://evil.example"})
+        self.assertEqual(connection.getresponse().status, 403)
+        self.assertEqual(self.sketches.sent_of(sketch_id, "p1"), [1])
+        self.assertEqual(control.request(port, "POST", path + "/remove", {}), (200, {"sends": [1]}))
+        self.assertEqual(control.request(port, "GET", path), (200, {"sends": []}))
+        self.assertEqual(control.request(port, "GET", f"/api/sketches/{sketch_id}/sent/..")[0], 400)
+
+
+class CloseupTest(Base):
+    PINS = [{"number": 1, "x": 100, "y": 80, "x2": 300, "y2": 200, "text": "read this"},
+            {"number": 2, "x": 600, "y": 90}, {"number": 3, "x": 5, "y": 5}]
+
+    def sent(self, **page) -> tuple[str, Path, dict]:
+        made = self.sketches.create("Shop", None, [("shop", PNG)])
+        sketch_id = made["id"]
+        image = made["pages"][0]["layers"][0]["image"]
+        close = self.sketches.add_image(sketch_id, OTHER_PNG)
+        page.setdefault("closeups", [{"image": close, "numbers": [1, 2], "around": [0, 0, 560, 420]}])
+        body = {"target": "new", "notes": "", "pages": [page_body(image, id="p1", pins=self.PINS, **page)]}
+        self.sketches.send(sketch_id, body)
+        _, folder, record = self.sketches.sends(sketch_id)[0]
+        return sketch_id, folder, record["pages"][0]
+
+    def test_the_brief_names_each_under_its_numbers(self) -> None:
+        _, folder, page = self.sent(no_closeup=[3])
+        path = folder / "shop-closeup-1.png"
+        self.assertEqual(path.read_bytes(), OTHER_PNG)
+        self.assertEqual(page["closeups"], [{"file": path.name, "numbers": [1, 2], "around": [0, 0, 560, 420]}])
+        lines = (folder / "brief.md").read_text(encoding="utf-8").split("\n")
+        first = lines.index("- 1: read this. Points to (300, 200), number at (100, 80)")
+        shows = "  Shows: (0, 0) to (560, 420) of the picture, at full size"
+        self.assertEqual(lines[first + 1:first + 3], [f"  Close-up: {path}", shows])
+        self.assertEqual(lines.count(f"  Close-up: {path}"), 2)
+        self.assertEqual(lines[lines.index("- 3: (no text) at (5, 5)") + 1], "No close-up for: 3")
+
+    def test_a_send_that_leaves_a_page_out_says_so(self) -> None:
+        made = self.sketches.create("Two", None, [("one", PNG), ("two", OTHER_PNG)])
+        image = made["pages"][0]["layers"][0]["image"]
+        close = [{"image": image, "numbers": [1], "around": [1, 2, 3, 4]}]
+        page = page_body(image, id=made["pages"][0]["id"], pins=self.PINS, closeups=close)
+        self.sketches.send(made["id"], {"target": "new", "notes": "", "pages": [page]})
+        self.assertIn("Not sent: two", self.sketches.brief(self.sketches.sends(made["id"])[0][1]))
+
+    def test_paths_follow_a_moved_folder_and_removal_says_so(self) -> None:
+        sketch_id, folder, _ = self.sent()
+        moved = folder.with_name("7")
+        folder.rename(moved)
+        self.assertIn(f"  Close-up: {moved / 'shop-closeup-1.png'}", self.sketches.brief(moved))
+        moved.rename(folder)
+        self.assertEqual(self.sketches.remove_sent(sketch_id, "p1"), [1])
+        brief = self.sketches.brief(folder)
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), ["brief.md", "send.json"])
+        self.assertEqual(brief.count("  Close-up removed by the person"), 2)
+        self.assertNotIn("closeup-1", brief)
+        self.assertNotIn("Shows:", brief)
+        self.assertIn("read this", brief)
+
+    def test_what_is_wrong_is_refused_and_nothing_is_made(self) -> None:
+        good = {"image": "0123456789abcdef.png", "numbers": [1], "around": [0, 0, 1, 1]}
+        for closeups in ("x", [good] * 13, [{**good, "numbers": []}], [{**good, "numbers": ["1"]}],
+                         [{**good, "around": [0, 0, 1]}], [{**good, "image": "../x.png"}],
+                         [good]):  # a picture that is not there
+            with self.assertRaises(store.StoreError):
+                self.sent(closeups=closeups)
+        with self.assertRaises(store.StoreError):
+            self.sent(no_closeup=[1.5])
+        self.assertEqual(list(self.sketches.root.glob("Sent/*/*")), [])
+
+    def test_the_size_is_the_drawn_pages(self) -> None:
+        """A canvas that was resized is drawn at the page's size, and the numbers are on it."""
+        made = self.sketches.create("Shop", None, [("shop", PNG)])
+        image = made["pages"][0]["layers"][0]["image"]
+        larger = PNG[:16] + struct.pack(">II", 900, 500) + bytes(9)
+        drawn = self.sketches.add_image(made["id"], larger)
+        page = page_body(image, id="p1", pins=self.PINS)
+        page["drawn"] = drawn
+        self.sketches.send(made["id"], {"target": "new", "notes": "", "pages": [page]})
+        self.assertEqual(self.sketches.sends(made["id"])[0][2]["pages"][0]["size"], "900x500")
+
+
+class LeftoverTest(Base):
+    def test_the_web_views_copies_of_pictures_are_taken_away(self) -> None:
+        web = self.sketches.root / "webview"
+        default = web / "EBWebView" / "Default"
+        for name in ("blob_storage/a", "Cache/Cache_Data", "Local Storage/leveldb"):
+            (default / name).mkdir(parents=True)
+            (default / name / "data").write_bytes(PNG)
+        app.clear_leftovers(web)
+        self.assertEqual(sorted(path.name for path in default.iterdir()), ["Local Storage"])
+        app.clear_leftovers(self.sketches.root / "not there")
+
+
+class ShortcutTest(Base):
+    def test_what_can_be_a_shortcut(self) -> None:
+        self.assertEqual(desktop.parse(desktop.DEFAULT_SHORTCUT), (0x2 | 0x4, 0x2C))
+        self.assertEqual(desktop.parse("PrintScreen"), (0, 0x2C))
+        self.assertEqual(desktop.parse("Alt+Shift+A"), (0x1 | 0x4, ord("A")))
+        self.assertEqual(desktop.parse("Ctrl+F5"), (0x2, 0x74))
+        for wrong in ("", "A", "Shift+A", "Ctrl+A", "Alt+A", "Ctrl+7", "F1", "Ctrl+F12", "Ctrl+Ctrl+A", "Win+A", "Ctrl+", None):
+            with self.assertRaises(ValueError, msg=wrong):
+                desktop.parse(wrong)
+        self.assertEqual(store.OPTIONS["shortcut"], desktop.DEFAULT_SHORTCUT)
+
+    def test_options_keep_what_is_right(self) -> None:
+        self.assertEqual(self.sketches.options(), store.OPTIONS)
+        self.sketches.set_options({**store.OPTIONS, "keep": False, "extra": 1})
+        self.assertFalse(self.sketches.options()["keep"])
+        (self.sketches.root / "options.json").write_text('{"keep": "no", "shortcut": 5, "told": true}')
+        self.assertEqual(self.sketches.options(), {**store.OPTIONS, "told": True})
+        self.assertTrue(store.OWN_FILES.fullmatch("options.json"))
+
+    def test_the_guards_are_there(self) -> None:
+        for reach in (desktop.register_hotkey, desktop.unregister_hotkey, desktop.shell_notify,
+                      desktop.show_overlay, desktop.open_run_key):
+            with self.assertRaises(ComputerTouched):
+                reach(0, 0)
+
+
+class SelectionTest(unittest.TestCase):
+    WINDOWS = [((100, 100, 200, 100), 7, "front"), ((50, 50, 500, 400), 8, "back")]
+
+    def made(self) -> desktop.Selection:
+        return desktop.Selection((800, 600), self.WINDOWS)
+
+    def test_a_click_takes_the_window_under_it(self) -> None:
+        picked = self.made()
+        picked.move((150, 150))
+        self.assertEqual(picked.shown(), (100, 100, 200, 100))
+        picked.press((150, 150))
+        self.assertEqual(picked.release((152, 151)), ("window", (100, 100, 200, 100), 7, "front"))
+        picked.press((60, 60))
+        self.assertEqual(picked.release((60, 60))[2], 8)
+        picked.press((700, 500))
+        self.assertIsNone(picked.release((700, 500)))  # no window: the capture window stays
+
+    def test_a_drag_takes_an_area_within_the_monitor(self) -> None:
+        picked = self.made()
+        picked.press((700, 500))
+        picked.move((900, -30))
+        self.assertEqual(picked.shown(), (700, 0, 100, 500))
+        self.assertEqual(picked.release((900, -30)), ("area", (700, 0, 100, 500), None, ""))
+        picked.press((10, 10))
+        self.assertIsNone(picked.release((10, 90)))  # no width
+        self.assertIsNone(self.made().release((5, 5)))  # a button that went down before
+
+    def test_enter_and_cancel(self) -> None:
+        self.assertEqual(self.made().enter(), ("screen", (0, 0, 800, 600), None, ""))
+        self.assertEqual(self.made().cancel(), ("cancel",))
+
+
+class OverlayTest(Base):
+    """The capture window, made but never shown: its messages are given to it by hand."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = unittest.mock.patch.object(desktop, "show_overlay", lambda overlay: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.answers: list = []
+
+    def made(self) -> desktop.Overlay:
+        # Left of the main monitor and above it, as a second one may be.
+        shot = (40, 30, bytes([200, 100, 50, 0]) * 1200)
+        overlay = desktop.Overlay((-40, -30, 40, 30), shot, [], 144, self.answers.append)
+        self.addCleanup(overlay.close)
+        return overlay
+
+    def test_it_ends_for_everything_that_must_end_it(self) -> None:
+        for message, value, expected in ((0x0100, 0x1B, ("cancel",)), (0x0205, 0, ("cancel",)),
+                                         (0x0010, 0, ("cancel",)), (0x0006, 0, ("lost",)),
+                                         (0x007E, 0, ("lost",)), (0x0113, 0, ("lost",)),
+                                         (0x0100, 0x0D, ("screen", (0, 0, 40, 30), None, ""))):
+            overlay = self.made()
+            window = overlay.window
+            self.answers.clear()
+            overlay.handle(window, message, value, 0)
+            self.assertEqual(self.answers, [expected], hex(message))
+            self.assertIsNone(overlay.window)
+            self.assertFalse(ctypes.windll.user32.IsWindow(ctypes.c_void_p(window)))
+            overlay.handle(window, message, value, 0)  # once only
+            self.assertEqual(len(self.answers), 1)
+
+    def test_an_error_ends_it(self) -> None:
+        overlay = self.made()
+        overlay.selection.move = unittest.mock.Mock(side_effect=RuntimeError)
+        with contextlib.redirect_stderr(io.StringIO()):
+            overlay.handle(overlay.window, 0x0200, 0, 0)
+        self.assertEqual((self.answers, overlay.window), ([("lost",)], None))
+
+    def test_it_paints_and_takes_a_drag(self) -> None:
+        overlay = self.made()
+        window = overlay.window
+        overlay.handle(window, 0x0201, 0, 5 | 5 << 16)
+        overlay.handle(window, 0x0200, 0, 25 | 20 << 16)
+        overlay.handle(window, 0x000F, 0, 0)
+        overlay.handle(window, 0x0202, 0, 25 | 20 << 16)
+        self.assertEqual(self.answers, [("area", (5, 5, 20, 15), None, "")])
+
+
+class DeskTest(Base):
+    """The thread by the clock, with its own unseen window and every real call stood in for."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.taken: set = set()  # keys other programs have
+        self.held: list = []
+        self.icons: list = []
+
+        def register(window, modifiers, key) -> bool:
+            if (modifiers, key) in self.taken:
+                return False
+            self.held.append((modifiers, key))
+            return True
+
+        stands = {"register_hotkey": register, "unregister_hotkey": lambda window: self.held.pop(),
+                  "shell_notify": lambda action, data: self.icons.append((action, data.info)) or True}
+        for name, stand in stands.items():
+            patcher = unittest.mock.patch.object(desktop, name, stand)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.program = unittest.mock.Mock()
+        self.desk = desktop.Desk(self.program, "Test", str(store.SOURCE / "companion.ico"))
+        self.desk.start()
+        self.addCleanup(self.desk.stop)
+
+    def test_a_taken_shortcut_leaves_the_one_before(self) -> None:
+        self.assertTrue(self.desk.set_shortcut("Ctrl+Alt+A"))
+        self.taken.add(desktop.parse("Ctrl+Alt+B"))
+        self.assertFalse(self.desk.set_shortcut("Ctrl+Alt+B"))
+        self.assertEqual((self.desk.shortcut, self.held), ("Ctrl+Alt+A", [desktop.parse("Ctrl+Alt+A")]))
+        self.assertTrue(self.desk.set_shortcut(None))
+        self.assertEqual(self.held, [])
+
+    def test_the_icon_and_notices(self) -> None:
+        self.assertFalse(self.desk.notice("no icon"))
+        self.assertTrue(self.desk.set_icon(True))
+        self.assertTrue(self.desk.added)
+        self.assertTrue(self.desk.notice("hello"))
+        self.assertEqual(self.icons[-1], (1, "hello"))
+        again = self.desk.again
+        self.icons.clear()
+        self.desk.call(lambda: self.desk.handle(self.desk.window, again, 0, 0))  # Explorer started anew
+        self.assertEqual(len(self.icons), 1)
+        self.desk.stop()
+        self.assertEqual(self.icons[-1][0], 2)
+        self.assertFalse(self.desk.thread.is_alive())
+
+    def capture(self, answer: tuple, shade: int = 90, protected: bool = False) -> None:
+        shot = (20, 10, bytes([shade, shade, shade, 0]) * 200)
+        monitor = {"x": 0, "y": 0, "width": 20, "height": 10, "dpi": 96}
+        patches = [unittest.mock.patch.object(desktop, "monitor_under_mouse", lambda: (1, monitor)),
+                   unittest.mock.patch.object(capture, "screen", lambda *area: shot),
+                   unittest.mock.patch.object(capture, "_protected", lambda handle: protected),
+                   unittest.mock.patch.object(desktop, "windows_on", lambda area: []),
+                   unittest.mock.patch.object(desktop, "Overlay", lambda area, shot, windows, dpi, done:
+                                              done(answer) or types.SimpleNamespace(window=None))]
+        with contextlib.ExitStack() as stack:
+            for each in patches:
+                stack.enter_context(each)
+            ended = threading.Event()
+            self.program.capture_ended.side_effect = lambda: ended.set()
+            self.program.capture_failed.side_effect = None
+            self.desk.call(self.desk.capture)
+            self.assertTrue(ended.wait(5))
+            time.sleep(0.05)
+
+    def test_what_is_picked_reaches_the_program_once(self) -> None:
+        self.capture(("window", (2, 2, 5, 4), 7, "msedge"))
+        picture = self.program.captured.call_args.args[0]
+        self.assertEqual((picture["name"], picture["numbered"], store.image_size(picture["png"])),
+                         ("Edge", True, (5, 4)))
+        self.capture(("screen", (0, 0, 20, 10), None, ""))
+        self.assertEqual(self.program.captured.call_args.args[0]["name"], "Screen 2")
+        self.capture(("area", (0, 0, 3, 3), None, ""))
+        self.assertEqual(self.program.captured.call_args.args[0]["name"], "Area")
+        self.assertEqual(self.program.capture_ended.call_count, 3)
+
+    def test_cancel_protected_and_black_give_nothing(self) -> None:
+        self.capture(("cancel",))
+        self.capture(("lost",))
+        self.program.captured.assert_not_called()
+        self.program.capture_failed.assert_not_called()
+        self.capture(("window", (2, 2, 5, 4), 7, "x"), protected=True)
+        self.capture(("cancel",), shade=0)
+        time.sleep(0.2)
+        self.program.captured.assert_not_called()
+        self.assertEqual([each.args[0] for each in self.program.capture_failed.call_args_list],
+                         [capture.PROTECTED] * 2)
+        self.assertEqual(self.program.capture_ended.call_count, 4)
+
+    def test_an_icon_that_was_not_added_is_tried_again_and_then_given_up(self) -> None:
+        with unittest.mock.patch.object(desktop, "shell_notify", lambda action, data: False):
+            self.assertFalse(self.desk.set_icon(True))
+            self.assertFalse(self.desk.added or self.desk.notice("hello"))
+            given_up = threading.Event()
+            self.program.icon_failed.side_effect = given_up.set
+            for _ in range(self.desk.ICON_TRIES):
+                self.desk.call(self.desk.try_icon_again)
+            self.assertTrue(given_up.wait(5))
+        self.desk.call(self.desk.try_icon_again)  # the taskbar is there after all
+        self.assertTrue(self.desk.added)
+
+    def test_a_failure_of_any_kind_is_said(self) -> None:
+        with unittest.mock.patch.object(capture, "crop", side_effect=MemoryError):
+            self.capture(("area", (0, 0, 3, 3), None, ""))
+        self.assertIn("could not be added", self.program.capture_failed.call_args.args[0])
+        self.program.captured.assert_not_called()
+
+    def test_own_windows_make_way_for_the_picture_and_come_back(self) -> None:
+        shown: list = []
+        for answer, given_back in ((("area", (0, 0, 3, 3), None, ""), False), (("cancel",), True),
+                                   (("lost",), False)):
+            shown.clear()
+            with unittest.mock.patch.object(desktop, "own_windows", lambda area: [11, 12]), \
+                    unittest.mock.patch.object(desktop, "show_window", lambda *args: shown.append(args)), \
+                    unittest.mock.patch.object(desktop.user32, "SetForegroundWindow",
+                                               lambda handle: shown.append("focus")), \
+                    unittest.mock.patch.object(desktop.user32, "GetForegroundWindow", lambda: 99):
+                self.capture(answer)
+            self.assertEqual(shown, [(11, 0), (12, 0), (12, 8), (11, 8)] + ["focus"] * given_back, answer)
+
+    def test_nothing_while_the_program_is_busy(self) -> None:
+        self.program.begin_capture.return_value = False
+        with unittest.mock.patch.object(capture, "screen", never_touch):
+            self.desk.call(self.desk.capture)
+        self.program.capture_ended.assert_not_called()
+
+
+class ClockTest(Base):
+    """Closing to the clock, coming back, quitting, and the options."""
+
+    def made(self, keep: bool = True, hidden: bool = False) -> app.Window:
+        self.sketches.set_options({**store.OPTIONS, "keep": keep})
+        window = app.Window.__new__(app.Window)
+        window.url, window.sketches, window.token = "http://localhost:1/", self.sketches, "t"
+        window.window = unittest.mock.Mock(get_current_url=lambda: "http://localhost:1/")
+        window.ready = threading.Event()
+        window.ready.set()
+        window.saving, window.capturing, window.taking = threading.Lock(), threading.Lock(), threading.Lock()
+        window.pictures, window.may_close, window.hidden = [], False, hidden
+        window.desk = unittest.mock.Mock()
+        window.desk.added = True
+        window.desk.notice.return_value = True
+        window.desk.set_shortcut.return_value = True
+        window.on_window_thread = lambda action: None
+        window.save = unittest.mock.Mock()
+        return window
+
+    def said(self, window: app.Window) -> str:
+        return " ".join(str(each.args[0]) for each in window.window.evaluate_js.call_args_list)
+
+    def test_closing_the_window_saves_and_goes_to_the_clock_and_says_so_once(self) -> None:
+        window = self.made()
+        order = []
+        window.save.side_effect = lambda: order.append(("save", window.hidden))
+        window.close_by_hand()
+        self.assertEqual((order, window.hidden, window.may_close), ([("save", False)], True, False))
+        window.desk.notice.assert_called_once_with(app.STILL_RUNNING)
+        window.window.destroy.assert_not_called()
+        window.front()
+        window.close_by_hand()
+        window.desk.notice.assert_called_once()
+
+    def test_a_save_that_fails_keeps_the_window_open(self) -> None:
+        window = self.made()
+        window.save.side_effect = store.StoreError("Not saved", 409)
+        with contextlib.redirect_stderr(io.StringIO()):
+            window.close_by_hand()
+        self.assertFalse(window.hidden or window.may_close)
+        self.assertIn("Not saved", self.said(window))
+        with self.assertRaises(store.StoreError):
+            window.close()
+
+    def test_with_keeping_off_closing_ends_the_program(self) -> None:
+        window = self.made(keep=False)
+        window.close_by_hand()
+        self.assertTrue(window.may_close and not window.hidden)
+        window.window.destroy.assert_called_once()
+
+    def test_close_hides_and_quit_ends(self) -> None:
+        window = self.made()
+        self.assertEqual(window.close(), {"hidden": True})
+        self.assertEqual(window.close(), {"hidden": True})
+        window.save.assert_called_once()
+        with unittest.mock.patch.object(threading, "Timer") as timer:
+            self.assertEqual(window.end_by_command(), {"closing": True})
+        timer.assert_called_once_with(0.3, window.window.destroy)
+        self.assertTrue(window.may_close and window.ending)
+
+    def test_a_quit_that_cannot_save_shows_the_window(self) -> None:
+        window = self.made(hidden=True)
+        window.save.side_effect = store.StoreError("Not saved", 409)
+        with contextlib.redirect_stderr(io.StringIO()):
+            window.quit()
+        self.assertFalse(window.hidden or window.may_close or window.ending)
+        self.assertIn("appShown", self.said(window))
+        self.assertIn("Not saved", self.said(window))
+
+    def test_status_and_opening_bring_it_back(self) -> None:
+        window = self.made(hidden=True)
+        window.pending = None
+        window.queue = threading.Lock()
+        window.window.evaluate_js.return_value = "abc"
+        self.assertTrue(window.status()["hidden"])
+        window.open(None)
+        self.assertFalse(window.status()["hidden"])
+
+    def test_signing_out_waits_only_for_unsaved_work(self) -> None:
+        import clr
+
+        clr.AddReference("System.Windows.Forms")
+        from System.Windows.Forms import CloseReason
+
+        window = self.made()
+        window.pump = lambda: time.sleep(0.01)
+        args = types.SimpleNamespace(CloseReason=CloseReason.UserClosing, Cancel=True)
+        window.on_form_closing(None, args)
+        self.assertTrue(args.Cancel and not window.by_windows)
+        args.CloseReason = CloseReason.WindowsShutDown
+        window.unsaved = True
+        window.on_form_closing(None, args)
+        window.save.assert_called_once()
+        self.assertFalse(args.Cancel)
+        # Another program may stop the sign-out: nothing here has ended or changed.
+        self.assertFalse(window.may_close or window.ending or window.hidden)
+        window.window.destroy.assert_not_called()
+        window.start_closing()  # the same closing, which is not one by hand
+        self.assertFalse(window.by_windows or window.hidden)
+        window.unsaved, args.Cancel = False, True
+        window.on_form_closing(None, args)
+        window.start_closing()
+        self.assertTrue(not args.Cancel and not window.may_close)
+        window.start_closing()  # later, by hand: to the clock as before
+        for _ in range(100):
+            if window.hidden:
+                break
+            time.sleep(0.02)
+        self.assertTrue(window.hidden)
+
+    def test_a_sign_out_waits_and_shows_the_window_when_the_save_fails(self) -> None:
+        import clr
+
+        clr.AddReference("System.Windows.Forms")
+        from System.Windows.Forms import CloseReason
+
+        window = self.made(hidden=True)
+        window.pump = lambda: time.sleep(0.01)
+        window.unsaved = True
+        window.save.side_effect = store.StoreError("Not saved", 409)
+        order = []
+        window.front = lambda: order.append("front")
+        window.say = lambda text: order.append(text)
+        args = types.SimpleNamespace(CloseReason=CloseReason.WindowsShutDown, Cancel=False)
+        with contextlib.redirect_stderr(io.StringIO()):
+            window.on_form_closing(None, args)
+        self.assertTrue(args.Cancel)
+        self.assertEqual(order, ["front", "Not saved"])
+
+    def test_without_the_icon_closing_ends_the_program(self) -> None:
+        window = self.made()
+        window.desk.added = False
+        window.close_by_hand()
+        self.assertTrue(window.may_close and not window.hidden)
+        window.window.destroy.assert_called_once()
+        window = self.made(hidden=True)
+        window.desk.added = False
+        window.icon_failed()
+        self.assertFalse(window.hidden)
+
+    def test_a_stored_shortcut_that_may_not_be_used_counts_as_the_first_one(self) -> None:
+        window = self.made()
+        self.sketches.set_options({**store.OPTIONS, "shortcut": "Ctrl+A"})
+        with unittest.mock.patch.object(desktop, "Desk") as made:
+            window.start_desk()
+        made.return_value.set_shortcut.assert_called_once_with(desktop.DEFAULT_SHORTCUT)
+        self.assertEqual(window.chosen_options()["shortcut"], desktop.DEFAULT_SHORTCUT)
+
+    def test_a_picture_too_big_and_a_failure_are_said_in_the_window(self) -> None:
+        window = self.made(hidden=True)
+        with unittest.mock.patch.object(store, "MAX_BYTES", len(PNG) - 1):
+            window.captured({"name": "Area", "numbered": False, "png": PNG})
+        self.assertFalse(window.hidden)
+        self.assertEqual(window.pictures, [])
+        self.assertIn("captureFailed", self.said(window))
+        self.assertIn("over 32 MB", self.said(window))
+
+    def test_the_page_tells_whether_it_has_unsaved_work(self) -> None:
+        window = self.made()
+        window.page_dirty("t", True)
+        self.assertTrue(window.unsaved)
+        window.page_dirty("wrong", False)
+        self.assertTrue(window.unsaved)
+
+    def test_no_capture_while_saving_ending_or_taking_one(self) -> None:
+        window = self.made()
+        self.assertTrue(window.begin_capture())
+        self.assertFalse(window.begin_capture())
+        window.capture_ended()
+        with window.saving:
+            self.assertFalse(window.begin_capture())
+        window.ending = True
+        self.assertFalse(window.begin_capture())
+        window.ending = False
+        window.ready.clear()
+        self.assertFalse(window.begin_capture())
+
+    def test_a_captured_picture_waits_for_the_page_and_brings_the_window(self) -> None:
+        window = self.made(hidden=True)
+        window.captured({"name": "Edge", "numbered": True, "png": PNG})
+        self.assertFalse(window.hidden)
+        self.assertIn("appCaptured", self.said(window))
+        self.assertEqual(window.capture_pending("wrong").get("pictures"), None)
+        pictures = window.capture_pending("t")["pictures"]
+        self.assertEqual([(each["name"], base64.b64decode(each["image"])) for each in pictures], [("Edge", PNG)])
+        self.assertEqual(window.capture_pending("t"), {"pictures": []})
+
+    def test_options(self) -> None:
+        window = self.made()
+        entries: list = []
+        with unittest.mock.patch.object(desktop, "set_startup", lambda *args: entries.append(args)), \
+                unittest.mock.patch.object(desktop, "startup", lambda name: False), \
+                unittest.mock.patch.object(store, "FROZEN", True):
+            self.assertEqual(window.options_get("t")["shortcut"], desktop.DEFAULT_SHORTCUT)
+            self.assertIn("error", window.options_set("wrong", {"keep": False}))
+            self.assertIn("error", window.options_set("t", {"shortcut": "Shift+A"}))
+            window.desk.set_shortcut.return_value = False
+            answer = window.options_set("t", {"shortcut": "Ctrl+Alt+K"})
+            self.assertIn("Another program", answer["problem"])
+            self.assertEqual(self.sketches.options()["shortcut"], desktop.DEFAULT_SHORTCUT)
+            window.desk.set_shortcut.return_value = True
+            self.assertEqual(window.options_set("t", {"shortcut": "Ctrl+Alt+K"})["shortcut"], "Ctrl+Alt+K")
+            window.options_set("t", {"shortcut_on": False})
+            window.desk.set_shortcut.assert_called_with(None)
+            window.options_set("t", {"startup": True})
+            self.assertEqual(entries[-1], (app.OWN_NAME, f'"{sys.executable}" --background'))
+            window.options_set("t", {"startup": False})
+            self.assertEqual(entries[-1], (app.OWN_NAME, None))
+            entries.clear()
+            window.options_set("t", {"keep": False, "startup": True})
+            self.assertEqual(entries, [(app.OWN_NAME, None)])
+            window.desk.set_icon.assert_called_with(False)
+
+    def test_no_route_reaches_the_options_or_a_capture(self) -> None:
+        made = server.SketchServer(("127.0.0.1", 0), self.sketches, app=FakeWindow())
+        threading.Thread(target=made.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(made.server_close)
+        self.addCleanup(made.shutdown)
+        for path in ("/api/options", "/api/app/options", "/api/app/capture", "/api/capture"):
+            self.assertEqual(control.request(made.server_address[1], "GET", path)[0], 404, path)
+            self.assertEqual(control.request(made.server_address[1], "POST", path, {})[0], 404, path)
+
+    def test_commands_tell_the_truth(self) -> None:
+        window = FakeWindow()
+        window.close = lambda: {"hidden": True}
+        window.status = lambda: {"window": True, "ready": True, "sketch": None, "hidden": True}
+        made = server.SketchServer(("127.0.0.1", 0), self.sketches, app=window)
+        threading.Thread(target=made.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(made.server_close)
+        self.addCleanup(made.shutdown)
+        self.sketches.set_app_state(1, {"pid": os.getpid(), "control": made.server_address[1]})
+        self.assertIn("by the clock", control.status_line(self.sketches, 1))
+        self.assertIn("still runs by the clock", control.close_window(self.sketches, 1))
+        with unittest.mock.patch.object(control, "wait_for_exit", lambda pid: lambda seconds: True):
+            control.quit_program(self.sketches, 1)
+        self.assertTrue(window.closed)
+
+    def test_a_start_with_windows(self) -> None:
+        def main(*args: str) -> tuple[int, unittest.mock.Mock, unittest.mock.Mock]:
+            with unittest.mock.patch.object(app, "set_dpi_aware"), \
+                    unittest.mock.patch.object(app, "run", return_value=0) as run, \
+                    unittest.mock.patch.object(app, "hand_over", return_value=True) as hand, \
+                    unittest.mock.patch.object(app, "only_instance", return_value=first), \
+                    unittest.mock.patch.object(app.signal, "signal"), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return app.main(list(args)), run, hand
+
+        first = True
+        self.assertTrue(main("--background")[1].call_args.args[3])
+        self.assertFalse(main()[1].call_args.args[3])
+        first = False
+        code, run, hand = main("--background")
+        self.assertEqual((code, run.called, hand.called), (0, False, False))
+        self.assertTrue(main()[2].called)
+        first = True
+        self.sketches.set_options({**store.OPTIONS, "keep": False})
+        self.assertFalse(main("--background")[1].called)
+
+
+class InstallerTest(unittest.TestCase):
+    """What the installer's script says. The update itself is tried with the Test installer."""
+
+    def test_a_program_that_waited_by_the_clock_is_started_there_again(self) -> None:
+        text = (store.SOURCE / "installer.iss").read_text(encoding="utf-8")
+        before = text.index("WaitingByClock := True")
+        self.assertLess(before, text.index("Result := ShutDown(CliPath"))
+        self.assertIn(control.WAITING, text[before - 200:before])
+        after = text.index("if WaitingByClock then")
+        self.assertIn("'--background'", text[after:after + 200])
+        self.assertLess(text.index("shutdown --done"), after)
+        self.assertIn("Flags: postinstall nowait skipifsilent; Check: NotWaiting", text)
+        uninstall = text[text.index("procedure CurUninstallStepChanged"):].split("\nprocedure ")[0]
+        self.assertNotIn("--background", uninstall)
+
+
+def red_png(width: int, height: int, *areas: tuple) -> bytes:
+    """A white picture with pure red areas, (x, y, width, height)."""
+    rows = []
+    for y in range(height):
+        row = bytearray(b"\xff" * (width * 3))
+        for left, top, wide, high in areas:
+            if top <= y < top + high:
+                row[left * 3:(left + wide) * 3] = b"\xff\x00\x00" * wide
+        rows.append(b"\x00" + bytes(row))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+
+
+EDGE = next((path for path in (Path(os.environ.get(root, "?")) / "Microsoft/Edge/Application/msedge.exe"
+                               for root in ("ProgramFiles(x86)", "ProgramFiles")) if path.is_file()), None)
+
+
+class Edge:
+    """A headless Edge with a profile of its own, driven over its debugging port. Nothing shows."""
+
+    def __init__(self, folder: Path) -> None:
+        self.process = subprocess.Popen(
+            [str(EDGE), "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={folder}",
+             "--no-first-run", "--disable-background-networking", "--disable-sync", "--disable-gpu",
+             "--window-size=1600,900", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.connect(folder)
+        except BaseException:
+            self.process.kill()
+            raise
+
+    def connect(self, folder: Path) -> None:
+        port_file, deadline, found = folder / "DevToolsActivePort", time.monotonic() + 30, ""
+        while not found.count("\n"):
+            if time.monotonic() > deadline:
+                raise OSError("Edge did not start")
+            time.sleep(0.1)
+            with contextlib.suppress(OSError):  # not there yet, or still being written
+                found = port_file.read_text()
+        port = int(found.split()[0])
+        target = []
+        while not target:
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            connection.request("GET", "/json/list")
+            target = [each for each in json.loads(connection.getresponse().read()) if each["type"] == "page"]
+            connection.close()
+        self.socket = socket.create_connection(("127.0.0.1", port), timeout=60)
+        path = urllib.parse.urlsplit(target[0]["webSocketDebuggerUrl"]).path
+        self.socket.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
+                            "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode())
+        self.stream = self.socket.makefile("rb")
+        while self.stream.readline() not in (b"\r\n", b""):
+            pass
+        self.number = 0
+
+    def write(self, data: bytes, kind: int = 1) -> None:
+        size = len(data)
+        head = bytes([0x80 | kind]) + (bytes([0x80 | size]) if size < 126 else
+                                       b"\xfe" + struct.pack(">H", size) if size < 65536 else
+                                       b"\xff" + struct.pack(">Q", size))
+        self.socket.sendall(head + bytes(4) + data)  # a mask of zeros leaves the data as it is
+
+    def read(self) -> dict:
+        whole = b""
+        while True:
+            first, size = self.stream.read(2)
+            if size > 125:
+                size = int.from_bytes(self.stream.read(2 if size == 126 else 8), "big")
+            whole += self.stream.read(size)
+            if first & 0x80:
+                return json.loads(whole)
+
+    def command(self, method: str, **params) -> dict:
+        self.number += 1
+        self.write(json.dumps({"id": self.number, "method": method, "params": params}).encode())
+        while True:
+            answer = self.read()
+            if answer.get("id") == self.number:
+                return answer.get("result", answer)
+
+    def run(self, script: str):
+        """`script` is the body of an async function run in the page; what it returns."""
+        answer = self.command("Runtime.evaluate", expression=f"(async () => {{{script}}})()",
+                              awaitPromise=True, returnByValue=True)
+        if "exceptionDetails" in answer or "result" not in answer:
+            raise AssertionError(json.dumps(answer)[:2000])
+        return answer["result"].get("value")
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            self.number += 1
+            self.write(json.dumps({"id": self.number, "method": "Browser.close"}).encode())
+        try:
+            self.process.wait(15)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+        self.stream.close()
+        self.socket.close()
+
+
+# What the tests do in the page, as the person would.
+PAGE_HELP = """
+    window.until = async (what) => {
+        for (let i = 0; i < 400; i += 1) {
+            if (what()) return;
+            await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        throw new Error(`never: ${what}`);
+    };
+    window.drawing = () => page().layers.find((l) => !l.image && !l.locked);
+    window.pictureOf = async (width, height, color) => {
+        const canvas = makeCanvas(width, height);
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, width, height);
+        return (await addBlob(await canvasBlob(canvas))).key;
+    };
+    window.pin = (x, y) => ({ id: newId('o'), type: 'pin', x, y, size: 30, color: '#0060ff', number: 1 });
+"""
+RED_IN = """
+    const blob = await (await fetch(`data:image/png;base64,%s`)).blob();
+    const bitmap = await createImageBitmap(blob);
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bitmap, 0, 0);
+    const data = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+    let red = 0;
+    // Faded red too, such as under a see-through layer.
+    for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] > 20 && data[i] - Math.max(data[i + 1], data[i + 2]) > 40) red += 1;
+    }
+    return { red, width: bitmap.width, height: bitmap.height };
+"""
+
+
+@unittest.skipUnless(EDGE, "Microsoft Edge is not installed")
+class PageTest(Base):
+    """The real page in a headless Edge, and what it really sends and saves."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.server = server.SketchServer(("127.0.0.1", 0), self.sketches)
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        profile = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(profile.cleanup)
+        self.edge = Edge(Path(profile.name))
+        self.addCleanup(self.edge.close)
+
+    def open(self, picture: bytes) -> None:
+        self.id = self.sketches.create("Shop", None, [("shop", picture)])["id"]
+        self.edge.command("Page.navigate",
+                          url=f"http://127.0.0.1:{self.server.server_address[1]}/?sketch={self.id}")
+        ready = ("return typeof doc === 'object' && !!doc && doc.pages.length === 1 "
+                 "&& [...images.values()].every((entry) => entry.loaded);")
+        deadline = time.monotonic() + 30
+        while True:
+            with contextlib.suppress(AssertionError):
+                if self.edge.run(ready):
+                    break
+            self.assertLess(time.monotonic(), deadline, "the page did not load")
+            time.sleep(0.1)
+        self.edge.run(PAGE_HELP)
+
+    def look(self, data: bytes) -> dict:
+        return self.edge.run(RED_IN % base64.b64encode(data).decode())
+
+    def sent(self) -> dict:
+        """Every picture of the sketch's sends, by file name."""
+        return {path.name: self.look(path.read_bytes())
+                for path in (self.sketches.root / "Sent" / self.id).rglob("*.png")}
+
+    def saved(self) -> list:
+        """Every picture in the sketch's file."""
+        path = self.sketches.find(self.id)
+        with zipfile.ZipFile(path) as file:
+            return [self.look(file.read(name)) for name in file.namelist()
+                    if name.endswith((".png", ".jpg", ".webp"))]
+
+    def unsaved(self) -> list:
+        return [self.look(path.read_bytes()) for path in (self.sketches.root / "Unsaved" / self.id).glob("*")
+                if path.suffix in (".png", ".jpg", ".webp")]
+
+    def send_it(self) -> dict:
+        self.edge.run("await sendSketch(false); await flush();")
+        found = self.sent()
+        self.assertTrue(found, self.edge.run("return $('send-result').textContent;"))
+        return found
+
+    def test_a_close_up_shows_no_more_than_the_drawn_picture(self) -> None:
+        self.open(red_png(1700, 500))
+        self.edge.run("""
+            const key = await pictureOf(100, 80, '#ff0000');
+            const cover = await pictureOf(120, 100, '#000000');
+            change(() => drawing().objects.push(imageObject(key, 200, 100, 100, 80),
+                imageObject(cover, 190, 90, 120, 100), pin(350, 150)));""")
+        found = self.send_it()
+        self.assertTrue(any("closeup" in name for name in found), found)
+        for name, picture in found.items():
+            self.assertEqual(picture["red"], 0, name)
+
+    def test_strokes_are_on_the_close_up_and_numbers_are_not(self) -> None:
+        self.open(red_png(1700, 500))
+        self.edge.run("""
+            change(() => drawing().objects.push({ id: newId('o'), type: 'box', x1: 200, y1: 100, x2: 300, y2: 180,
+                color: '#ff0000', fill: '#ff0000', size: 4 }, { ...pin(350, 150), color: '#ff0000' }));""")
+        closeup = next(picture for name, picture in self.send_it().items() if "closeup" in name)
+        self.assertGreater(closeup["red"], 100 * 80 * 0.9)
+        self.assertLess(closeup["red"], 104 * 84 + 50)  # the box, and not the number's disc as well
+
+    def test_what_was_moved_on_the_screenshot_layer_is_not_in_the_original(self) -> None:
+        self.open(red_png(800, 500, (100, 100, 80, 60)))
+        self.edge.run("""
+            const l = page().layers[0];
+            const moved = await pictureOf(80, 60, '#000000');
+            change(() => { l.locked = false;
+                l.objects.push(areaErase({ x: 100, y: 100, w: 80, h: 60 }), imageObject(moved, 400, 100, 80, 60)); });""")
+        found = self.send_it()
+        self.assertIn("shop-original.png", found)
+        for name, picture in found.items():
+            self.assertEqual(picture["red"], 0, name)
+
+    def test_hide_takes_what_was_moved_away_and_erased_too(self) -> None:
+        self.open(red_png(800, 500, (100, 100, 80, 60), (100, 300, 80, 60)))
+        self.edge.run("""
+            const l = page().layers[0];
+            const copy = await pictureOf(80, 60, '#ff0000');
+            change(() => { l.locked = false;
+                l.objects.push(areaErase({ x: 100, y: 100, w: 80, h: 60 }), imageObject(copy, 400, 100, 80, 60),
+                    { id: newId('o'), type: 'erase', size: 120, points: [[100, 330, 0.5], [190, 330, 0.5]] }); });
+            await flush();
+            hideArea({ x: 390, y: 90, w: 100, h: 80 }); // over the moved piece only
+            await flush();""")
+        self.send_it()
+        for where, pictures in (("sent", list(self.sent().values())), ("saved", self.saved()),
+                                ("unsaved", self.unsaved())):
+            self.assertEqual([each["red"] for each in pictures if each["red"]], [], where)
+        self.assertTrue(self.saved())
+
+    def test_a_smaller_canvas_cuts_the_picture(self) -> None:
+        self.open(red_png(800, 500, (600, 300, 100, 100)))
+        self.edge.run("resizePage(page(), 500, 400); await flush();")
+        self.assertEqual([(each["red"], each["width"], each["height"]) for each in self.saved()], [(0, 500, 400)])
+        for name, picture in self.send_it().items():
+            self.assertEqual((picture["red"], picture["width"], picture["height"]), (0, 500, 400), name)
+        self.edge.run("undo(); await flush();")
+        self.assertEqual([(each["red"], each["width"]) for each in self.saved()], [(10000, 800)])
+
+    def test_a_canvas_shrunk_before_is_sent_and_hidden_without_what_is_outside(self) -> None:
+        self.open(red_png(800, 500, (600, 300, 100, 100)))
+        # As 2.3 left it: a smaller page, and the whole picture still in the file.
+        self.edge.run("change(() => { page().width = 500; page().height = 400; }); await flush();")
+        self.assertEqual(self.saved()[0]["red"], 10000)
+        for name, picture in self.send_it().items():
+            self.assertEqual((picture["red"], picture["width"]), (0, 500), name)
+        self.edge.run("hideArea({ x: 10, y: 10, w: 50, h: 50 }); await flush();")
+        self.assertEqual([(each["red"], each["width"]) for each in self.saved()], [(0, 500)])
+        self.assertEqual([each["red"] for each in self.unsaved() if each["red"]], [])
+
+    def test_a_redo_during_a_send_leaves_nothing_behind(self) -> None:
+        self.open(red_png(800, 500, (100, 100, 80, 60)))
+        self.edge.run("""
+            hideArea({ x: 90, y: 90, w: 100, h: 80 });
+            await flush();
+            undo();
+            await flush();
+            const real = uploadImages;
+            let redone = false;
+            uploadImages = async (...args) => { // Redo while the send has its pictures on the way
+                if (send.uploading && !redone) {
+                    redone = true;
+                    redo();
+                    await flush();
+                }
+                return real(...args);
+            };
+            await sendSketch(false);
+            if (!redone) throw new Error('no redo during the send');
+            await flush();
+            // Sent before, with the old picture: the offer to remove it is made.
+            await until(() => $('dlg-ask').open);
+            $('dlg-ask').close();""")
+        self.assertTrue(any(each["red"] for each in self.sent().values()))  # what was on screen at Send
+        self.assertEqual([each["red"] for each in self.saved()], [0])
+        self.assertEqual([each["red"] for each in self.unsaved() if each["red"]], [])
+
+    def test_hide_is_refused_while_sending(self) -> None:
+        self.open(red_png(800, 500, (100, 100, 80, 60)))
+        found = self.edge.run("""
+            const before = page().layers[0].image;
+            send.busy = true;
+            hideArea({ x: 90, y: 90, w: 100, h: 80 });
+            setTool('hide');
+            // Let go after a send began: the same refusal.
+            send.busy = false;
+            const at = (type, x, y) => $('view').dispatchEvent(new PointerEvent(type, { bubbles: true,
+                pointerId: 1, button: 0, buttons: 1, isPrimary: true, pointerType: 'mouse',
+                clientX: $('view').getBoundingClientRect().left + ui.panX + x * ui.zoom,
+                clientY: $('view').getBoundingClientRect().top + ui.panY + y * ui.zoom }));
+            at('pointerdown', 90, 90);
+            at('pointermove', 200, 180);
+            const dragging = !!drag && drag.kind === 'hide';
+            send.busy = true;
+            at('pointerup', 200, 180);
+            send.busy = false;
+            return { dragging, same: page().layers[0].image === before, said: $('toast').textContent };""")
+        self.assertEqual((found["dragging"], found["same"]), (True, True))
+        self.assertIn("send is done", found["said"])
+
+    def test_every_waiting_capture_is_added_to_the_open_sketch_or_said(self) -> None:
+        self.open(red_png(200, 100))
+        picture = base64.b64encode(red_png(40, 30)).decode()
+        found = self.edge.run("""
+            const one = (name) => ({ name, numbered: false, image: '%s' });
+            const waiting = [[one('first'), one('second')], [{ name: 'broken', image: 'AAAA' }, one('third')]];
+            let asked = 0;
+            window.pywebview = { api: { capture_pending: async () => {
+                asked += 1;
+                return { pictures: waiting.shift() || [] };
+            }, page_dirty: async () => {} } };
+            const taken = appCaptured();
+            setDoc(blankDoc()); // the sketch changes while they are on their way
+            await taken;
+            await until(() => $('dlg-ask').open);
+            return { names: doc.pages.map((p) => p.name), said: $('dlg-ask-text').textContent, asked };""" % picture)
+        self.assertEqual([name for name in found["names"] if name in ("first", "second", "third")],
+                         ["first", "second", "third"])
+        self.assertIn("could not be added", found["said"])
+        self.assertEqual(found["asked"], 3)
+
+    def test_an_open_text_box_counts_as_unsaved(self) -> None:
+        self.open(red_png(200, 100))
+        found = self.edge.run("""
+            const told = [];
+            window.pywebview = { api: { page_dirty: async (token, unsaved) => told.push(unsaved) } };
+            startText(drawing(), { id: newId('o'), type: 'text', color: '#000000', size: 20, x: 10, y: 10, text: '' }, true);
+            editor.value = 'kept';
+            const open = told.at(-1);
+            await appSave();
+            await until(() => told.at(-1) === false);
+            return { open, text: drawing().objects[0].text };""")
+        self.assertEqual(found, {"open": True, "text": "kept"})
+
+    def test_a_shortcut_is_registered_only_when_confirmed(self) -> None:
+        self.open(red_png(200, 100))
+        found = self.edge.run("""
+            const changes = [];
+            let shortcut = 'Ctrl+Shift+PrintScreen';
+            const view = () => ({ shortcut, shortcut_on: true, keep: true, startup: false, installed: true });
+            window.pywebview = { api: { options_get: async () => view(), page_dirty: async () => {},
+                options_set: async (token, wanted) => { changes.push(wanted); shortcut = wanted.shortcut; return view(); } } };
+            await openOptions();
+            const tick = (id, on) => { $(id).checked = on; $(id).dispatchEvent(new Event('change', { bubbles: true })); };
+            tick('opt-Alt', true);
+            tick('opt-Shift', false);
+            const before = [changes.length, $('opt-use').disabled];
+            $('opt-use').click();
+            await until(() => changes.length);
+            await until(() => $('opt-use').disabled);
+            return { before, changes };""")
+        self.assertEqual(found, {"before": [0, False], "changes": [{"shortcut": "Ctrl+Alt+PrintScreen"}]})
+
+
+class StartupTest(Base):
+    """The real registry, but a key made for the test and deleted after it, never Windows' own."""
+
+    def test_writing_and_removing_the_entry(self) -> None:
+        import winreg
+
+        path = rf"Software\AI-Screenshot-Companion test {os.getpid()}"
+
+        def only_there(key: str, write: bool):
+            if key != path:
+                raise ComputerTouched(key)
+            return real_open_run_key(key, write)
+
+        def gone() -> None:
+            with contextlib.suppress(OSError):
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+
+        self.addCleanup(gone)
+        with unittest.mock.patch.object(desktop, "open_run_key", only_there), \
+                unittest.mock.patch.object(desktop, "RUN_KEY", path):
+            self.assertFalse(desktop.startup("x"))
+            desktop.set_startup("x", None)  # nothing to remove
+            desktop.set_startup("x", '"C:\\a b\\p.exe" --background')
+            self.assertTrue(desktop.startup("x"))
+            desktop.set_startup("x", None)
+            self.assertFalse(desktop.startup("x"))
+
+    def test_uninstalling_removes_it_and_the_test_variant_has_its_own(self) -> None:
+        script = (store.SOURCE / "installer.iss").read_text(encoding="utf-8")
+        self.assertIn("RegDeleteValue(HKCU, '{#RunKey}', '{#AppName}')", script)
+        self.assertIn(f'#define RunKey "{desktop.RUN_KEY}"', script)
+        self.assertIn(f'#define AppName "{store.NAME}"', script)
+        self.assertIn(f'#define AppName "{store.NAME} Test"', script)
+        self.assertEqual(app.OWN_NAME, store.NAME)
 
 
 OTHER_HOOKS = {"model": "x", "permissions": {"allow": ["Bash(ls:*)"]},

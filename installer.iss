@@ -20,6 +20,7 @@
 #define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{" + AppId + "}_is1"
 #define ProgId ProgramFolder + ".sketch"
 #define ExtensionKey "Software\Classes\.sketch"
+#define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
 #define UserChoiceKey "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.sketch\UserChoice"
 #define WebView2 "Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
@@ -79,7 +80,7 @@ Root: HKCU; Subkey: "{#ExtensionKey}\OpenWithProgids"; ValueType: string; ValueN
 Root: HKCU; Subkey: "{#ExtensionKey}"; ValueType: string; ValueData: "{#ProgId}"; Check: MayOwnExtension
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "Open {#AppName}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\{#AppExe}"; Description: "Open {#AppName}"; Flags: postinstall nowait skipifsilent; Check: NotWaiting
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\_internal"
@@ -88,6 +89,7 @@ Type: dirifempty; Name: "{app}"
 [Code]
 var
   DeleteData: Boolean;
+  WaitingByClock: Boolean; // the program was running with no window when the update began
 
 // Runs a command program. Output is what it printed, or why it could not be run. Code is the
 // program's exit code, or -1 if it could not be run.
@@ -193,7 +195,12 @@ begin
       mbConfirmation, MB_OKCANCEL, IDOK) <> IDOK then
       Result := 'The update was cancelled, so nothing was closed or changed.';
   if Result = '' then
+  begin
+    // Asked before it is closed. Versions that never wait by the clock never say this.
+    if ProgramRuns(CliPath) and RunCli('status', Output) and (Pos('is waiting by the clock', Output) > 0) then
+      WaitingByClock := True;
     Result := ShutDown(CliPath, '{#AppName}');
+  end;
 end;
 
 // Whether no other program has .sketch files.
@@ -210,9 +217,16 @@ end;
 
 // Windows Settings > Apps runs UninstallString. /SILENT leaves out Inno's own question, and
 // /ASK brings up the program's own window in its place. QuietUninstallString stays without /ASK.
+// Not offered where it is started by the clock anyway: opening it would bring up a window.
+function NotWaiting: Boolean;
+begin
+  Result := not WaitingByClock;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Output: String;
+  Code: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
@@ -220,6 +234,9 @@ begin
       '"' + ExpandConstant('{uninstallexe}') + '" /SILENT /ASK');
     // The files are in place, so connected Claude sessions may join again.
     RunCli('shutdown --done', Output);
+    // It waited by the clock before, so it does again, without a window; also after a silent update.
+    if WaitingByClock then
+      Exec(ExpandConstant('{app}\{#AppExe}'), '--background', '', SW_SHOW, ewNoWait, Code);
   end;
 end;
 
@@ -373,6 +390,9 @@ begin
     RegDeleteValue(HKCU, '{#ExtensionKey}', '');
     RegDeleteKeyIfEmpty(HKCU, '{#ExtensionKey}');
   end;
+  // "Start with Windows", which the program writes under its own name only when ticked.
+  if CurUninstallStep = usPostUninstall then
+    RegDeleteValue(HKCU, '{#RunKey}', '{#AppName}');
   // Before any file is removed, as the command program does the work.
   if (CurUninstallStep = usUninstall) and DeleteData and not RunCli('remove-data --yes', Output) then
     SuppressibleMsgBox('Your sketches were not deleted. {#AppName} is still being '

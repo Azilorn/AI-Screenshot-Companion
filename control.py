@@ -17,6 +17,7 @@ import store
 
 READY_SECONDS = 45  # a first start unpacks WebView2 data
 SAVE_SECONDS = 100  # longer than the window waits for the page to save
+WAITING = "is waiting by the clock"  # what status says then; installer.iss looks for it
 
 
 def request(port: int, method: str, path: str, data: dict | None = None,
@@ -71,13 +72,14 @@ def running(sketches: store.Store, port: int) -> dict | None:
     return {**found, "control": state["control"]}
 
 
-def post(window: dict, path: str, data: dict) -> None:
+def post(window: dict, path: str, data: dict) -> dict:
     try:
         status, answer = request(window["control"], "POST", path, data, SAVE_SECONDS)
     except OSError as problem:
         raise store.StoreError(f"{store.NAME} did not answer: {problem}", 502) from None
     if status != 200:
         raise store.StoreError(answer.get("error") or f"{store.NAME} answered {status}", status)
+    return answer
 
 
 def window_command() -> list[str]:
@@ -156,10 +158,24 @@ def close_window(sketches: store.Store, port: int) -> str:
     if not window:
         return not_open(sketches, port)
     ended = wait_for_exit(window["pid"])
-    post(window, "/api/app/close", {})
+    if post(window, "/api/app/close", {}).get("hidden"):
+        ended(0)  # lets go of the handle
+        return (f"The window of {store.NAME} is closed and its sketch saved. It still runs by the clock; "
+                "shutdown ends it.")
     if not ended(20):
         raise store.StoreError(f"{store.NAME} saved but has not closed yet")
     return f"{store.NAME} is closed."
+
+
+def quit_program(sketches: store.Store, port: int) -> None:
+    """Saves and ends the program, also one that would stay by the clock when closed."""
+    window = running(sketches, port)
+    if not window:
+        return
+    ended = wait_for_exit(window["pid"])
+    post(window, "/api/app/quit", {})
+    if not ended(20):
+        raise store.StoreError(f"{store.NAME} saved but has not closed yet")
 
 
 def program_processes() -> dict[int, str]:
@@ -203,8 +219,7 @@ def shutdown(sketches: store.Store, seconds: float = 10) -> str:
     the program's files are free. No hook starts to wait for a while after. Fails if a window cannot
     save, or if something still runs. Never kills anything."""
     for port in sketches.app_ports():
-        if running(sketches, port):
-            close_window(sketches, port)
+        quit_program(sketches, port)
     deadline = time.monotonic() + seconds
     waits = [(each["pid"], f"a session waiting as '{each['label']}' (process {each['pid']})",
               wait_for_exit(each["pid"]))
@@ -229,4 +244,6 @@ def status_line(sketches: store.Store, port: int) -> str:
     window = running(sketches, port)
     if not window:
         return not_open(sketches, port)
+    if window.get("hidden"):
+        return f"{store.NAME} {WAITING}, with no window ({window.get('sketch') or 'new sketch'})."
     return f"{store.NAME} is open ({window.get('sketch') or 'new sketch'})."

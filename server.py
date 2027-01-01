@@ -171,6 +171,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_picture(file, sketches.picture(sketch_id, file))
             case ["api", "sketches", sketch_id, "state"]:
                 self.send_json(sketches.state(sketch_id))
+            case ["api", "sketches", sketch_id, "sent", page_id]:
+                self.send_json({"sends": sketches.sent_of(sketch_id, page_id)})
             case ["api", "notices"]:
                 self.send_json({"notices": sketches.notices()})
             case ["api", "converting"]:
@@ -244,10 +246,12 @@ class Handler(BaseHTTPRequestHandler):
                     sketches.expect(sketch_id)
                 window.open(sketch_id)
                 self.send_json({"sketch": sketch_id})
+            case ["api", "app", "quit"]:
+                self.json_body()
+                self.send_json(self.window().end_by_command())
             case ["api", "app", "close"]:
                 self.json_body()
-                self.window().close()
-                self.send_json({"closing": True})
+                self.send_json(self.window().close())
             case ["api", "sketches"]:
                 self.json_body()
                 self.send_json(sketches.reserve())
@@ -258,6 +262,9 @@ class Handler(BaseHTTPRequestHandler):
             case ["api", "sketches", sketch_id, "images"]:
                 data = self.checked_body(tuple(store.IMAGE_TYPES.values()))
                 self.send_json({"image": sketches.add_image(sketch_id, data)})
+            case ["api", "sketches", sketch_id, "sent", page_id, "remove"]:
+                self.json_body()
+                self.send_json({"sends": sketches.remove_sent(sketch_id, page_id)})
             case ["api", "sketches", sketch_id, "send"]:
                 body = self.json_body()
                 # Any program here can call a route, and the message says the person pressed Send.

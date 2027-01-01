@@ -22,7 +22,7 @@ AI-Screenshot-Companion.exe shows a local page in its own window. The page is Py
 | `third-party-licenses.md` (in `docs/`) | Licences of what is in the built program; installed with it |
 
 ## Files on disk
-Everything the program keeps is in one data folder: `AI-Screenshot-Companion Files` in the user's Documents folder (where Windows says that is, so a redirected or OneDrive folder is followed). On Linux `~/Documents/AI-Screenshot-Companion Files`, or `~/AI-Screenshot-Companion Files` without a Documents folder. `ASC_HOME` names another folder, for tests; it must be a full path. It keeps nothing in AppData or the registry; only Setup and Windows do. A data folder that cannot be reached, such as one on a disconnected network, gives a message and the program does not open.
+Everything the program keeps is in one data folder: `AI-Screenshot-Companion Files` in the user's Documents folder (where Windows says that is, so a redirected or OneDrive folder is followed). On Linux `~/Documents/AI-Screenshot-Companion Files`, or `~/AI-Screenshot-Companion Files` without a Documents folder. `ASC_HOME` names another folder, for tests; it must be a full path. It keeps nothing in AppData, and in the registry only the "Start with Windows" entry the person ticks (below). A data folder that cannot be reached, such as one on a disconnected network, gives a message and the program does not open.
 
 ```
 AI-Screenshot-Companion Files/
@@ -41,11 +41,12 @@ AI-Screenshot-Companion Files/
   converted.json            what was converted, and what could not be; convert.lock beside it
   app-<port>.json           the open window's process ID and control port
   window.json               the window's size, position and whether it is maximized
+  options.json              the shortcut, and whether the program stays by the clock
   webview/                  the window's browser storage: colors, sizes, panel choice
   app.log                   errors from the window, newest 100 KB at most
 ```
 
-A `known.json` or `window.json` that does not hold a JSON object counts as empty, and a value of the wrong type as missing.
+A `known.json`, `window.json` or `options.json` that does not hold a JSON object counts as empty, and a value of the wrong type as missing.
 
 `known.json` is `{"<id>": {"path", "file", "holds", "request"}}`. `file` is the volume and file index (`st_dev-st_ino`), only on a fixed or removable NTFS or ReFS drive and never an index of 0. `holds` is the ID inside a copy that could not be written and so is known here by another. `request` is a hash of the question and capture requests that `ask` or `new` on this computer made (or that came with a converted folder of this data folder). It is changed under `known.lock`, read again inside the lock, and written in one step. When it cannot be read it is not written. A record that cannot be written is kept while the program runs. A `settings.json` or `approvals.json` left by an earlier version is ignored and left there.
 
@@ -70,7 +71,7 @@ A `.sketch` file is a zip holding `sketch.json` (deflated) and `images/<file>` (
 
 **Size.** `sketch.json` is written compactly, in UTF-8. It may be at most 32 MB and 256 KB, for writing as for reading, which every request of at most 32 MB fits. Larger work is refused before anything is written.
 
-**Unsaved.** An uploaded picture waits in `Unsaved\<id>\` until a save puts it in the file. The picture in the file is preferred, and one from `Unsaved` is used only if it still hashes to its name. A save that takes a picture out of a file first puts it there, so that undo can bring it back. At the start of the window or server, ones older than 7 days go, as do `.sketch-*.tmp` files older than an hour. The window holds the pictures of the open sketch itself, so it can save them even when the file is gone.
+**Unsaved.** An uploaded picture waits in `Unsaved\<id>\` until a save puts it in the file. The picture in the file is preferred, and one from `Unsaved` is used only if it still hashes to its name. A save that takes a picture out of a file first puts it there, so that undo can bring it back; a save with `scrub` does the opposite (see Hide). At the start of the window or server, ones older than 7 days go, as do `.sketch-*.tmp` files older than an hour. The window holds the pictures of the open sketch itself, so it can save them even when the file is gone.
 
 **Files from strangers.** Read with these limits, before anything in them is used: at most 1 GB on disk and unpacked; a list of at most 2000 entries and 512 KB (and no zip64 record); only the names `sketch.json` and `images/<file>`, each once; stored or deflated, not encrypted; `sketch.json` at most 32 MB and 256 KB and a picture at most 32 MB, counted as read, whatever the zip says. A picture must be the kind its name says by its first bytes, hash to its name, and be at most 65535 a side and 200 million pixels. `sketch.json` passes the checks below, and no number in it may be infinite. Nothing is ever unpacked to a path, and nothing in a file is run. A file that fails is called damaged, with the reason, and is not changed; it is left out of `list`.
 
@@ -132,14 +133,17 @@ All bodies and answers are JSON unless noted. Errors are `{"error": "..."}` with
 | `PUT /api/sketches/<id>` | Replaces title, notes and pages. Body has the `revision` and `stamp` it was based on, `at` (which file it opened) and `named`, the title the page was last told: the file is renamed only if `title` differs from both that and the file name. `revision` 0 makes the file, once there is a page or a note. 409 if the revision or stamp is old, 410 as above, 507 if it cannot be written. Answers `{"revision", "updated", "title", "stamp", "at"}` |
 | `POST /api/sketches/<id>/images` | Body is the picture itself (`image/png`, `image/jpeg`, `image/webp`; at most 32 MB, type checked from its first bytes): `{"image": "<file>"}` |
 | `GET /api/sketches/<id>/images/<file>` | The picture |
+| `GET /api/sketches/<id>/sent/<page>` | `{"sends": [1, 3]}`: the sends that still hold pictures of that page |
+| `POST /api/sketches/<id>/sent/<page>/remove` `{}` | Removes those pictures from `Sent\<id>\`: the drawn picture, the original and the close-ups `send.json` names for the page, if they are plain files in the send's folder. Each `brief.md` says they were removed, and `send.json` gets `"removed": true` for the page. Notes and numbers' texts stay. `{"sends": [...]}` it changed |
 | `GET /api/converting` | `{"converting": {"done", "total"}}`, or null when nothing is being converted |
 | `GET /api/notices` | `{"notices": [...]}`: folders that could not be converted and have not been said |
 | `POST /api/notices` `{}` | They have been said |
 | `GET /api/listeners` | `{"listeners": [{"id", "label", "sketch"}]}`: live `wait` listeners. No route lists Claude sessions or their sends: only the window's bridge does (below) |
 | `POST /api/sketches/<id>/send` | See below |
-| `GET /api/app` | `{"app": "ai-screenshot-companion", "pid", "data", "window"}`, `data` being a hash of the data folder's path; on the window's control port also `"ready"` and `"sketch"` |
+| `GET /api/app` | `{"app": "ai-screenshot-companion", "pid", "data", "window"}`, `data` being a hash of the data folder's path; on the window's control port also `"ready"`, `"sketch"` and `"hidden"` |
 | `POST /api/app/open` `{"sketch": "<id>" or null}` | Window only (409 otherwise): saves, switches to that sketch if given, comes to the front |
-| `POST /api/app/close` `{}` | Window only: saves, then closes. An error and still open if it cannot save |
+| `POST /api/app/close` `{}` | Window only: saves, then does what closing the window does: `{"hidden": true}` where the program stays by the clock, else it ends, `{"closing": true}`. An error and the window open if it cannot save |
+| `POST /api/app/quit` `{}` | Window only: saves, then ends the program, for `shutdown`. An error, and the window shown, if it cannot save |
 
 ### Sending
 ```json
@@ -147,6 +151,14 @@ All bodies and answers are JSON unless noted. Errors are `{"error": "..."}` with
  "pages": [{"id": "p1", "name": "shop", "note": "...", "marked": true, "drawn": "<file>", "original": "<file> or null", "layers": ["Drawing"],
             "pins": [{"number": 1, "x": 100, "y": 80, "x2": 300, "y2": 200, "text": "label these bars"}]}]}
 ```
+A page may add `"closeups": [{"image": "<file>", "numbers": [1, 3], "around": [left, top, right, bottom]}]`, at most 12, and `"no_closeup": [5]` (below). Each picture is uploaded and checked like the others, is copied to `<page>-closeup-<n>.png`, and is named in `brief.md` under every number it is for:
+
+```
+- 1: label these bars. Points to (300, 200), number at (100, 80)
+  Close-up: C:\...\Sent\<id>\1\shop-closeup-1.png
+  Shows: (20, 0) to (580, 420) of the picture, at full size
+```
+
 `target` is `new` (start a new session) or `this` (carry on in the listening session). The page uploads any picture the sketch does not have yet and the flattened pictures first, through the images route. The server makes the next `Sent\<id>\<n>\`, copies the pictures in, writes `brief.md`, then writes `send.json` last. It answers `{"send": 1, "delivered": true, "queued": false, "start": null, "revision": 4, "answered_now": false, "stamp": "...", "at": "...", "paste": "..."}`.
 
 A send with a `session` is taken only from the window's bridge (`claude_send`); the route answers 403 to one. It has `target` `this` and no `listener`, and is refused unless that session is open and has joined. Its `send.json` also has `session` and `ref`, a random reference. Its place in the line is written before `send.json`, with what that will say, so that a crash between the two loses nothing: the next look at the line writes `send.json` if it is still missing after 10 seconds. It is answered at once with `queued`.
@@ -156,6 +168,10 @@ A send to a new Claude session is taken only from the bridge too (`claude_start`
 - `delivered`: the listener read the send. The server waits up to 3 seconds for that when the named listener looks live, because one that was just killed still does. If false, the send is saved and unread, and the page shows the paste line. A listener that is slower can still read it later.
 - `answered_now`: this send marked the question answered, which raised `revision`. The page takes over the new revision and stamp only then, and only if it is one above its own; otherwise another tab has saved, and the next save must be refused rather than overwrite that work.
 - `paste`: one line for a new session of any agent that can read files: the absolute path of `brief.md`, and to read it and the pictures beside it. The paths of the pictures in an old `brief.md` are corrected when `wait` or `read` prints it, so they survive a renamed data folder; the file is not changed.
+
+**What is sent of a page** is its drawn picture, its original and its close-ups. The original is the Screenshot layer's picture as stored, unless that layer has erasers or its picture is larger than the page: then it is the layer as it shows (on white, without numbers), cut to the page. A hidden Screenshot layer gives no original.
+
+**Canvas.** Making it smaller cuts every layer's own picture to the new size; Undo brings it back.
 
 A page's `pins` lists its numbered pins in picture pixels, sorted by number: `x`, `y` where the number is, `x2`, `y2` where its arrow points, only with an arrow; for a box or circle, `shape` and `around`, `[left, top, right, bottom]`, in their place; and `text`, only if it has one. The page takes them from the snapshot it sends: pins on visible layers of which at least a quarter of the number is on the picture and not erased. A pin that has become a picture (one without text, moved after the eraser cut it, or lifted as part of an area) is not listed. The server takes at most 200 a page, whole numbers no further than 100000 from 0; `pins` may be left out.
 
@@ -182,6 +198,27 @@ A number's text is put on its own line after `- <number>: `, with every line bre
 "Send to" is one list, in this order: `wait` sessions waiting for this sketch in particular, Claude sessions, other `wait` sessions, **New Claude session** (only in the window, and only where Claude Code for the terminal is found or `claude:` links have a program) and **New session (line to paste)**. One that waits for this very sketch is chosen unless another is picked by hand. A choice made by hand stays: after a send, for other sketches and after a restart (localStorage `sendTo`; a `wait` session is known again by its label). Without one it is a new session, or the waiting session if the sketch has a question; "a new session", and what 2.1 stored for it (`new`), is New Claude session where `claude:` links have a program, or where it starts by itself and a project is set, else the line to paste. If the chosen session has closed, or has not joined, the list says so and both Send buttons are off: nothing else is picked in its place. A send to "New session (line to paste)" is passed on by a `wait` session if there is one, else it is only saved, with the line to paste. A `wait` session takes no sends to New Claude session.
 
 After **Send this one**, the next page in the strip that is unsent or edited since opens; at the last one it stays. New, Open and Load the newer one are disabled while a send runs. The question counts as answered whenever `answered_now` is true, whether or not the revision is taken over.
+
+## Hide
+A tool (**R**): the person drags a rectangle, and a solid dark block takes the place of those pixels in **every picture of the page**: the screenshot, pasted pictures, filled areas, and those of hidden and locked layers. Each gets a new picture, so a picture that another page also uses stays as it is there (the page says so). The new pictures also lose, for good, what erasers of their layer cover (so what was moved or cut away too) and what lies outside the page; a layer's own picture is cut to the page's size. This is done to every picture of the page, wherever the rectangle is. Strokes, shapes, texts and numbers are not changed. A picture drawn scaled or between pixels is painted a little beyond the rectangle, as its neighbours mix into it. Rotating, resizing and cropping afterwards keep the block, as it is part of the picture. The area copied on the page is forgotten; what is already on Windows' clipboard is not.
+
+- Nothing is hidden while a picture of the page is not loaded, or while a send runs, also when the button is let go after one started.
+- A send is followed by another save, so that a Redo made while it ran leaves nothing in `Unsaved\`. A Redo that hides again offers to remove sent pictures as Hide does.
+- **Undo** brings it back while the sketch is open. The page keeps the old pictures in memory only.
+- From then on, until the sketch is closed, every save is sent with `"scrub": true`: the server keeps no copy of a picture that leaves the file and empties `Unsaved\<id>\`, also of the flattened pictures earlier sends uploaded. The page uploads again what undo brings back. While a send is uploading, a save does not scrub.
+- A save that fails, or is refused because the sketch was changed elsewhere, says that what was hidden is still in the file.
+- Before each send the page asks whether the file is still as it last saved it, so that a tab that did not hide cannot send what another one hid.
+- Closing the sketch (another sketch, New, or the window closing to the clock) makes it final: the page lets go of the old pictures and its undo history. The window also deletes the web view's `blob_storage` and `Cache` folders before it opens and after it closes.
+- If the page was sent before, the page says so and offers to remove its pictures from `Sent` (the routes above), those of this sketch's sends only. What an AI has already seen cannot be taken back.
+- Not reached: copies of the `.sketch` file made elsewhere, `Old format\` of a converted sketch, and what Windows or a sync program keeps of earlier file versions.
+
+## Close-ups
+Made by the page when it sends, while **Options > Add close-ups** is ticked (localStorage `closeups`, on at first), for a page likely to be shrunk on the AI's side: longest side over 1568 pixels, or over 1568 patches of 28 x 28. So 1280 x 720 gets none and 1920 x 1080 does.
+
+- One for each listed number: 560 x 420 around the arrow's tip (the number itself without an arrow), or the whole box or circle with 40 pixels around it, never smaller than 560 x 420; moved to stay on the page. A box or circle larger than 1120 x 840 gets none.
+- Two that overlap by more than half of the smaller share one, around both, while that is at most 1200 x 920. At most 12 on a page. `brief.md` says which numbers got none.
+- Cut at real size from the page as it is drawn, without the numbers: strokes, shapes and texts are on it, so it never shows more than the drawn picture, except what a number itself covers. A page without a picture gets none.
+- `around` is in the same pixels as the numbers. The send line counts them: "1 screenshot, 3 close-ups".
 
 ## Review strip
 Above the canvas, below the question and above the color row, in place of page tabs. It is how several screenshots are marked up and sent together. At its right end are + (blank page), Rename, Delete and Page....
@@ -283,9 +320,9 @@ The text after a failure names the buttons that are shown.
 ## Installing
 `dist/AI-Screenshot-Companion-Setup.exe` installs for the current user, without elevation, to `%LOCALAPPDATA%\Programs\AI-Screenshot-Companion` (there is no folder page): `AI-Screenshot-Companion.exe`, `ai-screenshot-companion-cli.exe`, their shared `_internal` and `third-party-licenses.md`. It adds a Start menu entry, registers `.sketch` files for this user (below), an optional desktop shortcut (ticked at first, remembered on update) and offers to open the program. 64-bit Windows 10 or 11. It needs the WebView2 Runtime, which Windows 11 has; if it is missing Setup says where to get it and downloads nothing.
 
-Installing again updates in place. If the program is open or a session is waiting, Setup first says that it will be saved and closed; Cancel stops the update and closes nothing. A silent install takes OK. Setup then runs the installed `ai-screenshot-companion-cli.exe shutdown` and stops if that fails, then replaces `_internal`. Once the files are in place it runs `shutdown --done`, and connected Claude sessions join again by themselves at their next reply. It asks before putting an older version over a newer one. A silent install (`/VERYSILENT /SUPPRESSMSGBOXES`) refuses to go back a version.
+Installing again updates in place. If the program is open or a session is waiting, Setup first says that it will be saved and closed; Cancel stops the update and closes nothing. A silent install takes OK. Setup then runs the installed `ai-screenshot-companion-cli.exe shutdown` and stops if that fails, then replaces `_internal`. Once the files are in place it runs `shutdown --done`, and connected Claude sessions join again by themselves at their next reply. A program that was waiting by the clock (as `status` says) is started there again, with `--background`, after an interactive or silent update, and Setup then does not offer to open it; one that was open or not running is left as before. It asks before putting an older version over a newer one. A silent install (`/VERYSILENT /SUPPRESSMSGBOXES`) refuses to go back a version.
 
-Uninstall from Settings > Apps. A window asks to confirm, with an unticked box to also move the sketches, sent pictures and converted folders to the Recycle Bin (`remove-data --yes`). Sketches saved in other folders are never touched. Cancel only reads the folder's path (`folder`), to show it: the program stays open and sessions keep waiting. After Uninstall it runs `shutdown`, and stops with nothing removed if that fails. Then it runs `disconnect`, silent uninstall included (if that cannot change the settings, or the installed program cannot be started, it says which entries stay and how to delete them), and `shutdown` once more; only then are the data (if ticked) and the program removed. It removes the program folder, shortcuts and what it registered for `.sketch`, nothing else. A silent uninstall never deletes data. Settings > Apps runs `unins000.exe /SILENT /ASK`; Setup writes that so that the program's window is the only question, and `unins000.exe` started by hand starts itself again that way.
+Uninstall from Settings > Apps. A window asks to confirm, with an unticked box to also move the sketches, sent pictures and converted folders to the Recycle Bin (`remove-data --yes`). Sketches saved in other folders are never touched. Cancel only reads the folder's path (`folder`), to show it: the program stays open and sessions keep waiting. After Uninstall it runs `shutdown`, and stops with nothing removed if that fails. Then it runs `disconnect`, silent uninstall included (if that cannot change the settings, or the installed program cannot be started, it says which entries stay and how to delete them), and `shutdown` once more; only then are the data (if ticked) and the program removed. It removes the program folder, shortcuts, what it registered for `.sketch` and the "Start with Windows" entry, nothing else. A silent uninstall never deletes data. Settings > Apps runs `unins000.exe /SILENT /ASK`; Setup writes that so that the program's window is the only question, and `unins000.exe` started by hand starts itself again that way.
 
 **.sketch files.** Under `HKCU\Software\Classes`: the type `AI-Screenshot-Companion.sketch` (the program's icon; opens `AI-Screenshot-Companion.exe "%1"`), listed under `.sketch\OpenWithProgids`. It is made the default of `.sketch` only if no program has that extension (no default in `HKCR\.sketch`, and no choice of the person's for another); if one does, ours is only under "Open with". The uninstaller removes our type and our entry, and the default only if it is still ours.
 
@@ -305,7 +342,7 @@ It makes `build/venv` from `requirements.txt` if missing, builds `dist/AI-Screen
 - The window also listens on a port of its own, written to `app-<port>.json`, for the open and close commands.
 - The page's Content-Security-Policy allows only what was served to it, and `data:` and `blob:` pictures. pywebview's own scripts still run.
 - The window never leaves its page: every navigation of the main frame elsewhere is cancelled, a web link then opening in the browser. The page also refuses drops other than files, except text into a text field.
-- The X saves first. If saving fails, the window stays open and says why, with the banner that saves a copy. Closing or changing sketch waits for a running send, so its sent marks are saved, and fails the same way after 15 seconds.
+- The X saves first, then hides the window to the clock (below) or, with that off, ends the program. If saving fails, the window stays open and says why, with the banner that saves a copy. Closing or changing sketch waits for a running send, so its sent marks are saved, and fails the same way after 15 seconds.
 - The window starts at 80% of the screen (at least 380x500), remembers where it was, and comes back on screen if that monitor is gone.
 - Copy and Export PNG work in the window. Reading the clipboard is allowed for its own address only.
 ## Capture
@@ -318,9 +355,32 @@ Only in the program's window: a **Capture** button beside Add scene, also inside
 - Left out of the list: minimised, tool, cloaked and untitled windows, and the desktop shell. At most 100 are listed, the front one first.
 - A window is asked to draw itself (`PrintWindow` with `PW_RENDERFULLCONTENT`), which works where it is covered. If its contents come out black, or it is drawn for another scaling than its monitor's, it is brought to the front and the screen is copied; if another program's window is still over it, nothing is added. A layered click-through overlay over it counts too, unless it says it is fully transparent; one that does not overlap it never does. If the contents are still black, or the window has asked Windows to keep it out of pictures, nothing is added and the person is told. So a window that really is all black cannot be captured this way.
 - Pictures, previews and titles stay in memory. Nothing of them reaches the disk or `app.log` until the person adds the picture, which then is saved with the sketch like any other.
+- The shortcut (below) captures too, from any program.
 - Capture is a function the window gives its own page (as Open is). No route and no command takes a picture or names a file to open, and the window offers none of its functions (capture, Open, Connect) when another process serves the page. Each call must also bring a random token that only this process puts into the page it serves, and come while the page is at its address.
 
 An AI can only ask: `--capture "what to capture"` (up to 4, each at most 20000 characters) on `new` and `ask`. With no `--image` the sketch then starts with no page. Above the canvas each request shows as "Your AI asks for a capture: ..." with a button that opens the capture dialog. The person picks, may draw, and presses Send as usual.
+
+## The shortcut, and staying by the clock
+`desktop.py`: one thread with an unseen window of its own holds the hotkey, the icon and the capture window. It runs only in a window process that serves the page itself. **Only the person reaches any of it:** the options and what was captured are bridge calls (`options_get`, `options_set`, `capture_pending`, `page_dirty`), with the page's token. No route or command presses the shortcut, opens the capture window, changes an option or tells that a capture was made.
+
+**Options** (the status bar's button, or the icon's menu), kept in `options.json`:
+
+| | At first | |
+|---|---|---|
+| Capture from any program with a shortcut | on, Ctrl+Shift+Print Screen | Ctrl, Shift, Alt and one of Print Screen, F1 to F11, A to Z, 0 to 9. A letter or digit needs two of Ctrl, Shift and Alt, an F key one; a stored shortcut that breaks this counts as the first one. A changed combination is registered only on **Use this shortcut** |
+| Keep running by the clock when the window is closed | on | Off: closing ends the program, and the shortcut works only while it is open |
+| Start with Windows | off | Installed only. Writes `"<exe>" --background` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, named `AI-Screenshot-Companion` (`... Test` for the test variant). Removed by unticking, by turning keeping off and by uninstalling |
+
+The shortcut is registered with `RegisterHotKey` (no keyboard hook). If another program has it, the one before stays, or none, the person is told, and Options opens to pick another. `--background` starts with no window; it does nothing where the program already runs or keeping is off.
+
+**Pressed**, the monitor with the mouse is copied and shown dimmed in a topmost window exactly over it (real pixels, whatever the scaling, also left of or above the main monitor). A click takes the window under the mouse, cut from that frozen picture; a drag of 5 pixels or more takes an area; Enter the whole monitor; Esc or a right click cancels. The shortcut does nothing while that window is up, while the program saves, ends or converts, or while another capture runs. This program's own windows that show on that monitor are hidden first and come back in every case; after a cancel without taking the keyboard from what had it.
+
+- The capture window ends itself when it loses the keyboard, a monitor is added, removed or changed, anything in it fails, or after 2 minutes. Only Esc and the right click give the keyboard back to what had it; otherwise it is left where it went.
+- The same rules as Capture hold: windows of this program are never picked; a protected window, or black, adds nothing and says so.
+- The picture waits in memory. The window comes to the front and the page adds every waiting one, one after the other, as a new page of the sketch that is open by then ("Edge 1", "Screen 2" or "Area"), with the number tool; while a dialog is open or a send runs, after that. A save for closing or switching takes them first, and quitting waits for one being cut out.
+- A picture that cannot be added (over 32 MB, protected, any failure) is said in a box in the window, which comes to the front.
+
+**By the clock.** Only while Windows really shows the icon; if it did not add it, closing ends the program, and a window that was already hidden comes back after about 30 seconds of trying. Closing the window saves, then hides it; the page, the server, `wait` listeners and sends to Claude sessions go on. The first time, a notification says the program still runs and how to quit. The icon: a click opens the window; its menu has Open, Capture, Options and Quit. `open`, a second start and a double-clicked `.sketch` bring the window back. Quit saves, and shows the window with the reason if it cannot. The icon is put back when Explorer restarts. While Windows signs out, a program with nothing unsaved (an open text box counts as unsaved) lets it go ahead. Else it saves, for up to 4 seconds, and then lets it go ahead. It never ends itself for this: Windows does, and if another program stops the sign-out, this one goes on as before. A save that fails holds the sign-out up, and the window comes to the front with the reason.
 
 ## Sizes and scaling
 The interface grows with the window: factor = (smaller of width/1600 and height/900) to the power 0.75, kept between 1 and 2.5, in CSS pixels, times the "Interface" setting in the status bar (80 to 200%; Ctrl+plus, Ctrl+minus, Ctrl+0 for 100%). Sizes in `style.css` are rem. The canvas is drawn at device pixels.
@@ -348,12 +408,12 @@ Installed: `"%LOCALAPPDATA%\Programs\AI-Screenshot-Companion\ai-screenshot-compa
 | `new --title T [--image PATH [--note TEXT]]... [--capture TEXT]...` | The same, without a question |
 | `wait --label L [--sketch ID] [--minutes N]` | Listens until a sketch is sent to it, prints its `brief.md` and exits 0. Exits 3 after N minutes, default 240. Exits 4, printing "AI-Screenshot-Companion was closed for an update", if `shutdown` removes its listener file. With `--sketch` it takes only that sketch |
 | `open [ID or path]` | Starts the AI-Screenshot-Companion.exe beside it, or switches the open one to that sketch after saving. Returns when it is ready |
-| `close` | Saves and closes the window. Fails, leaving it open, if it cannot save |
-| `status` | Whether the window is open, and on which sketch |
+| `close` | Saves and closes the window, as its X does: the program may stay by the clock. Fails, leaving it open, if it cannot save |
+| `status` | Whether the window is open or the program waits by the clock, and on which sketch |
 | `list` | The sketches in `Sketches\` and those opened from elsewhere, newest first: ID, title, file, with unread sends marked |
 | `read ID` | Prints the latest `brief.md` of that sketch and marks it read |
 | `folder` | Shows the data folder, for the uninstaller |
-| `shutdown [--check \| --done]` | For the installer and uninstaller. `--check` closes nothing and prints `In use` or `Not in use`. `--done` lets hooks wait again. Without either: Saves and closes every window (failing, and leaving all as it is, if one cannot save), closes the program to hooks for 10 minutes (or until `--done`, Connect or the window's next start), then ends every `wait` and every Claude session's waiter. Returns once they and the program's other processes are gone, after about 10 s at most, else fails naming what still runs. Never kills anything. Sends in the line stay |
+| `shutdown [--check \| --done]` | For the installer and uninstaller. `--check` closes nothing and prints `In use` or `Not in use`. `--done` lets hooks wait again. Without either: Saves and ends every window's program, also one by the clock (failing, and leaving all as it is, if one cannot save), closes the program to hooks for 10 minutes (or until `--done`, Connect or the window's next start), then ends every `wait` and every Claude session's waiter. Returns once they and the program's other processes are gone, after about 10 s at most, else fails naming what still runs. Never kills anything. Sends in the line stay |
 | `claude-hook` | What Claude Code's hooks run, once connected |
 | `disconnect` | Takes the hooks out of Claude's settings, ends the waiters, clears the line and removes `start` |
 | `remove-data --yes` | Moves what the program made in the data folder (the items listed under Files on disk) to the Recycle Bin, then removes the folder if it is empty. Other items stay and are named; so is a link standing where an item would be |

@@ -16,7 +16,7 @@ const LINE = 1.25;
 const HISTORY_LIMIT = 200;
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 const QUICK_COLORS = ['#e5383b', '#f8961e', '#ffd60a', '#38b000', '#0096c7', '#3a5bd9', '#9d4edd', '#ffffff', '#000000'];
-const TOOL_KEYS = { v: 'select', p: 'pen', k: 'highlight', e: 'erase', f: 'fill', l: 'line', a: 'arrow', b: 'box', o: 'ellipse', t: 'text', n: 'pin', i: 'pick', m: 'area', h: 'pan' };
+const TOOL_KEYS = { v: 'select', p: 'pen', k: 'highlight', e: 'erase', f: 'fill', l: 'line', a: 'arrow', b: 'box', o: 'ellipse', t: 'text', n: 'pin', i: 'pick', m: 'area', h: 'pan', r: 'hide' };
 const SIZES = {
   pen: [1, 60, 5], highlight: [6, 100, 22], erase: [4, 160, 30], line: [1, 30, 4], arrow: [1, 30, 6], box: [1, 30, 4],
   ellipse: [1, 30, 4], text: [10, 160, 28], pin: [14, 80, 30],
@@ -68,6 +68,7 @@ const ui = {
   fitted: true,
   space: false,
   hover: null,
+  closeups: readStored('closeups', true), // whether a send of a large screenshot adds close-ups
 };
 
 function blankDoc() {
@@ -92,7 +93,8 @@ const images = new Map();
 let imageGeneration = 0;
 
 function addImage(key, url, blob) {
-  const entry = { key, url, blob, img: new Image(), loaded: false, remote: {} };
+  // `remote` is what the server called it, and `missing` the sketches whose files no longer have it.
+  const entry = { key, url, blob, img: new Image(), loaded: false, remote: {}, missing: new Set() };
   entry.ready = new Promise((resolve, reject) => {
     entry.img.onload = () => {
       entry.loaded = true;
@@ -110,9 +112,9 @@ function addImage(key, url, blob) {
 }
 
 // A picture made on the page, usable at once. It is turned into a file when the sketch is saved.
-function canvasImage(canvas) {
+function canvasImage(canvas, url = canvas.toDataURL('image/png')) {
   const key = newId('local-');
-  images.set(key, { key, url: canvas.toDataURL('image/png'), blob: null, img: canvas, loaded: true, ready: Promise.resolve(), remote: {} });
+  images.set(key, { key, url, blob: null, img: canvas, loaded: true, ready: Promise.resolve(), remote: {}, missing: new Set() });
   return key;
 }
 
@@ -571,6 +573,112 @@ function pinsOf(p) {
   return pins.sort((a, b) => a.number - b.number);
 }
 
+// A large screenshot is made smaller before the AI sees it (longest side over 1568 pixels, or over
+// 1568 patches of 28 x 28), so small text near a number is sent again at full size.
+const shrunk = (p) => Math.max(p.width, p.height) > 1568 || Math.ceil(p.width / 28) * Math.ceil(p.height / 28) > 1568;
+const CLOSEUP = { w: 560, h: 420, margin: 40, most: 12, shapeW: 1120, shapeH: 840 };
+
+// Where the close-ups of a page go, for the pins as pinsOf() lists them: [{rect, numbers}], and
+// the numbers that get none.
+function planCloseups(p, pins) {
+  const shots = [];
+  const none = [];
+  if (!shrunk(p)) return { shots, none };
+  const place = (cx, cy, width, height) => {
+    const w = Math.min(width, p.width);
+    const h = Math.min(height, p.height);
+    return { x: clamp(Math.round(cx - w / 2), 0, p.width - w), y: clamp(Math.round(cy - h / 2), 0, p.height - h), w, h };
+  };
+  const area = (r) => r.w * r.h;
+  for (const pin of pins) {
+    let rect;
+    if (pin.around) {
+      const [left, top, right, bottom] = pin.around;
+      if (right - left > CLOSEUP.shapeW || bottom - top > CLOSEUP.shapeH) {
+        none.push(pin.number); // it gains little
+        continue;
+      }
+      rect = place((left + right) / 2, (top + bottom) / 2,
+        Math.max(CLOSEUP.w, right - left + 2 * CLOSEUP.margin), Math.max(CLOSEUP.h, bottom - top + 2 * CLOSEUP.margin));
+    } else rect = place(pin.x2 ?? pin.x, pin.y2 ?? pin.y, CLOSEUP.w, CLOSEUP.h);
+    // Two that overlap for the most part become one, if that stays small enough to gain anything.
+    let shared = null;
+    for (const shot of shots) {
+      const other = shot.rect;
+      const across = Math.min(rect.x + rect.w, other.x + other.w) - Math.max(rect.x, other.x);
+      const down = Math.min(rect.y + rect.h, other.y + other.h) - Math.max(rect.y, other.y);
+      if (across <= 0 || down <= 0 || across * down <= Math.min(area(rect), area(other)) / 2) continue;
+      const x = Math.min(rect.x, other.x);
+      const y = Math.min(rect.y, other.y);
+      const both = { x, y, w: Math.max(rect.x + rect.w, other.x + other.w) - x, h: Math.max(rect.y + rect.h, other.y + other.h) - y };
+      if (both.w > CLOSEUP.shapeW + 2 * CLOSEUP.margin || both.h > CLOSEUP.shapeH + 2 * CLOSEUP.margin) continue;
+      shot.rect = both;
+      shared = shot;
+      break;
+    }
+    if (shared) shared.numbers.push(pin.number);
+    else if (shots.length < CLOSEUP.most) shots.push({ rect, numbers: [pin.number] });
+    else none.push(pin.number);
+  }
+  return { shots, none };
+}
+
+// The picture a page started from, which holds nothing its layer does not show on the page: where
+// something was erased or moved away, or the canvas is smaller, it is made from the layer as it
+// looks. Null if that layer is not shown.
+async function originalOf(sketchId, p, base) {
+  if (!base || !base.visible || !base.opacity) return null;
+  const { img, remote } = images.get(base.image);
+  const { w, h } = pictureSize(img);
+  if (w <= p.width && h <= p.height && !base.objects.some((o) => o.type === 'erase')) return remote[sketchId];
+  const own = makeCanvas(p.width, p.height);
+  const layerCtx = own.getContext('2d');
+  layerCtx.drawImage(img, 0, 0);
+  for (const o of base.objects) if (o.type !== 'pin') drawObject(layerCtx, o);
+  const canvas = makeCanvas(p.width, p.height);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, p.width, p.height);
+  ctx.drawImage(own, 0, 0);
+  return uploadBlob(sketchId, await canvasBlob(canvas));
+}
+
+// The drawn page without its numbers, so that a close-up never shows more than the drawn picture
+// does. Null if it has no picture.
+function cleanPage(p) {
+  const canvas = makeCanvas(p.width, p.height);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, p.width, p.height);
+  const own = makeCanvas(p.width, p.height);
+  const layerCtx = own.getContext('2d');
+  let any = false;
+  for (const l of p.layers) {
+    if (!l.visible) continue;
+    any = any || Boolean(l.image) || l.objects.some((o) => o.type === 'image');
+    layerCtx.clearRect(0, 0, p.width, p.height);
+    if (l.image && images.get(l.image).loaded) layerCtx.drawImage(images.get(l.image).img, 0, 0);
+    for (const o of l.objects) if (o.type !== 'pin') drawObject(layerCtx, o);
+    ctx.globalAlpha = l.opacity;
+    ctx.drawImage(own, 0, 0);
+    ctx.globalAlpha = 1;
+  }
+  return any ? canvas : null;
+}
+
+// Makes and uploads the close-ups of a page, at real size: what the send says about them.
+async function makeCloseups(sketchId, p, pins) {
+  const { shots, none } = planCloseups(p, pins);
+  const clean = shots.length ? cleanPage(p) : null;
+  if (!clean) return { closeups: [], no_closeup: none.length ? none : [] };
+  const closeups = [];
+  for (const { rect, numbers } of shots) {
+    const image = await uploadBlob(sketchId, await canvasBlob(cropCanvas(clean, rect)));
+    closeups.push({ image, numbers, around: [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h] });
+  }
+  return { closeups, no_closeup: none };
+}
+
 // A saved picture is named by its content, so it keeps that name through saving and reloading.
 const pictureName = (key) => (key && images.has(key) && Object.values(images.get(key).remote)[0]) || key || null;
 
@@ -647,6 +755,15 @@ function render() {
   const live = drag && drag.live ? drag.live
     : wait ? { layerId: wait.layerId, objects: [shapePreview(wait, ui.at && toPage(ui.at))] } : null;
   drawPage(vctx, p, live, textEdit ? textEdit.id : wait && wait.object.id);
+  if (drag && drag.kind === 'hide' && drag.rect) {
+    vctx.fillStyle = HIDE_COLOR;
+    vctx.globalAlpha = 0.75;
+    vctx.fillRect(drag.rect.x, drag.rect.y, drag.rect.w, drag.rect.h);
+    vctx.globalAlpha = 1;
+    vctx.strokeStyle = '#fff';
+    vctx.lineWidth = px(1) / ui.zoom;
+    vctx.strokeRect(drag.rect.x, drag.rect.y, drag.rect.w, drag.rect.h);
+  }
   vctx.restore();
 
   const line = px(1) / ui.zoom; // one interface pixel, in page pixels
@@ -798,6 +915,7 @@ function step(from, to) {
   shapeWait = null;
   const back = snapshot();
   const state = from.pop();
+  const held = imageKeys(doc.pages);
   // Stepping back again shows the page that changes, unless this step adds or removes a page.
   if (state.pages.length === doc.pages.length && state.pageId !== ui.pageId) {
     back.pageId = state.pageId;
@@ -825,6 +943,7 @@ function step(from, to) {
     fit();
   }
   changed();
+  if (from === redoStack) hiddenAgain(held);
 }
 
 const undo = () => step(undoStack, redoStack);
@@ -1179,6 +1298,166 @@ function selectAll() {
   refresh();
 }
 
+// ---------------------------------------------------------------- hide
+
+// Hide paints a dark block over the pixels of every picture of the page, for good: each gets a new
+// picture without them, so the old one leaves the file at the next save. Pictures are never changed
+// in place, as another page may use the same one, and undo needs the old one while the sketch is open.
+const HIDE_COLOR = '#1c1d22';
+const HIDE_HINT = 'Drag over what must not be sent: it is painted out of every picture of this screenshot. '
+  + 'Your own drawing, text and numbers stay. Undo works until the sketch is closed; then it is final.';
+const STILL_IN_FILE = ' What you hid is still in the file.';
+
+// The rectangle between two points, whole pixels outward, within the page.
+function hideRect(p, from, to) {
+  const x1 = clamp(Math.floor(Math.min(from.x, to.x)), 0, p.width);
+  const y1 = clamp(Math.floor(Math.min(from.y, to.y)), 0, p.height);
+  const x2 = clamp(Math.ceil(Math.max(from.x, to.x)), 0, p.width);
+  const y2 = clamp(Math.ceil(Math.max(from.y, to.y)), 0, p.height);
+  return x2 > x1 && y2 > y1 ? { x: x1, y: y1, w: x2 - x1, h: y2 - y1 } : null;
+}
+
+const pictureSize = (img) => ({ w: img.naturalWidth || img.width, h: img.naturalHeight || img.height });
+
+// A copy of the picture shown at x, y in width by height page pixels, without anything that must
+// not stay in it: what lies in the area, what an eraser covers (a moved or cut area too), and what
+// is outside the page. `base` is a layer's own picture, which is cut to the page's size.
+// Null if it holds none of these; `image` is null if nothing of it is on the page.
+function cleanedPicture(p, area, key, erasers, base, x = 0, y = 0, width = 0, height = 0) {
+  const { img } = images.get(key);
+  const { w, h } = pictureSize(img);
+  const shownW = width || w;
+  const shownH = height || h;
+  if (x >= p.width || y >= p.height || x + shownW <= 0 || y + shownH <= 0) return { image: null, hit: false };
+  const sx = w / shownW;
+  const sy = h / shownH;
+  // A picture drawn smaller, larger or between pixels mixes neighbours: paint a little more.
+  const spill = (scale, at) => (scale === 1 && Number.isInteger(at) ? 0 : Math.ceil(scale) + 1);
+  const x1 = Math.max(0, Math.floor((area.x - x) * sx) - spill(sx, x));
+  const y1 = Math.max(0, Math.floor((area.y - y) * sy) - spill(sy, y));
+  const x2 = Math.min(w, Math.ceil((area.x + area.w - x) * sx) + spill(sx, x));
+  const y2 = Math.min(h, Math.ceil((area.y + area.h - y) * sy) + spill(sy, y));
+  const hit = x2 > x1 && y2 > y1;
+  // The part of the picture that is on the page.
+  const left = Math.max(0, Math.floor(-x * sx));
+  const top = Math.max(0, Math.floor(-y * sy));
+  const right = Math.min(w, Math.ceil((p.width - x) * sx));
+  const bottom = Math.min(h, Math.ceil((p.height - y) * sy));
+  const outside = left > 0 || top > 0 || right < w || bottom < h;
+  const cutting = erasers.filter((eraser) => {
+    const b = bounds(eraser);
+    return b.x < x + shownW && b.x + b.w > x && b.y < y + shownH && b.y + b.h > y;
+  });
+  if (!hit && !cutting.length && !outside) return null;
+  const canvas = makeCanvas(base ? right : w, base ? bottom : h);
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  ctx.setTransform(sx, 0, 0, sy, -x * sx, -y * sy);
+  for (const eraser of cutting) drawObject(ctx, eraser);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, w, top);
+  ctx.clearRect(0, 0, left, h);
+  ctx.clearRect(0, bottom, w, h);
+  ctx.clearRect(right, 0, w, h);
+  if (hit) {
+    ctx.fillStyle = HIDE_COLOR;
+    ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+  }
+  let url = canvas.toDataURL('image/png');
+  // A large photo may be too big as PNG, and JPEG has no see-through parts.
+  if (url.length * 0.75 > MAX_IMAGE_BYTES && !cutting.length && !outside) url = canvas.toDataURL('image/jpeg', 0.92);
+  if (url.length * 0.75 > MAX_IMAGE_BYTES) throw new Error('The painted picture would be over 32 MB, so nothing was hidden.');
+  return { image: canvasImage(canvas, url), hit };
+}
+
+// Every layer counts, hidden and locked ones too.
+function hideArea(area) {
+  if (send.busy) { // also one that began while the rectangle was dragged
+    toast('Wait until the send is done, then hide.');
+    return;
+  }
+  const p = page();
+  if (!p) return;
+  if ([...imageKeys([p])].some((key) => !images.get(key) || !images.get(key).loaded)) {
+    toast('A picture of this screenshot is not loaded, so nothing was hidden. Try again in a moment.');
+    return;
+  }
+  const taken = new Set(); // the old pictures
+  const made = new Set(); // the new ones
+  let hit = false;
+  let results;
+  try {
+    results = p.layers.map((l) => {
+      const erasersAfter = (i) => l.objects.slice(i + 1).filter((o) => o.type === 'erase');
+      const replaced = (old, found) => {
+        taken.add(pictureName(old));
+        if (found.image) made.add(found.image);
+        hit = hit || found.hit;
+        return found.image;
+      };
+      let { image } = l;
+      if (image) {
+        const found = cleanedPicture(p, area, image, erasersAfter(-1), true);
+        if (found) image = replaced(image, found);
+      }
+      const objects = l.objects.flatMap((o, i) => {
+        if (o.type !== 'image') return [o];
+        const found = cleanedPicture(p, area, o.image, erasersAfter(i), false, o.x, o.y, o.width, o.height);
+        if (!found) return [o];
+        const key = replaced(o.image, found);
+        return key ? [{ ...o, image: key }] : [];
+      });
+      return { image, objects };
+    });
+  } catch (error) {
+    toast(error.message);
+    return;
+  }
+  if (!hit) {
+    toast('There is no picture there to hide. Your own drawing is not changed by Hide.');
+    return;
+  }
+  doc.scrub = true; // from now on a save leaves no copy of a picture behind
+  doc.hideKeys = new Set([...(doc.hideKeys || []), ...made]);
+  change(() => {
+    p.layers.forEach((l, i) => {
+      l.image = results[i].image;
+      l.objects = results[i].objects;
+    });
+  });
+  doc.hidSeq = changeSeq;
+  ui.clip = null; // an area copied before may show it
+  for (const key of [...layerCache.keys()]) if (key.startsWith(`${p.id}/`)) layerCache.delete(key);
+  if (doc.pages.some((other) => other !== p && [...imageKeys([other])].some((key) => taken.has(pictureName(key))))) {
+    toast('Another screenshot of this sketch uses the same picture and still shows it. Hide it there too.');
+  }
+  offerRemoveSent(doc, p.id).catch((error) => toast(error.message));
+}
+
+// Sends made before still hold the old picture.
+async function offerRemoveSent(sketch, pageId) {
+  if (!sketch.id) return;
+  const path = `/api/sketches/${sketch.id}/sent/${pageId}`;
+  const { sends } = await api(path);
+  if (!sends.length || doc !== sketch) return;
+  const which = `${sends.length === 1 ? 'send' : 'sends'} ${sends.join(', ')}`;
+  const agreed = await confirmed(`This screenshot was sent before from this sketch (${which}), and those copies still show what you just hid. `
+    + "Remove that screenshot's pictures from this program's Sent folder? What your AI has already seen cannot be taken back.",
+  'Remove them');
+  if (!agreed) return;
+  await sendJson(`${path}/remove`, 'POST', {});
+  toast('Removed from the Sent folder. What your AI has already seen cannot be taken back.');
+}
+
+// A Redo that hides again is like hiding: sends made meanwhile are asked about, after a send
+// that is still running.
+function hiddenAgain(before) {
+  const p = page();
+  if (!p || !doc.hideKeys || ![...imageKeys([p])].some((key) => doc.hideKeys.has(key) && !before.has(key))) return;
+  if (send.busy) doc.offerPage = p.id;
+  else offerRemoveSent(doc, p.id).catch((error) => toast(error.message));
+}
+
 // ---------------------------------------------------------------- paint bucket
 
 // Fills the area of similar color around the point, judged on the visible page, and adds it
@@ -1236,8 +1515,15 @@ function bucketFill(point, color) {
 
 // ---------------------------------------------------------------- whole-page changes
 
+// A smaller canvas cuts the layers' own pictures too; undo brings them back.
 function resizePage(p, width, height) {
   change(() => {
+    for (const l of p.layers) {
+      const base = l.image && images.get(l.image);
+      if (!base || !base.loaded) continue;
+      const { w, h } = pictureSize(base.img);
+      if (w > width || h > height) l.image = canvasImage(cropCanvas(base.img, { x: 0, y: 0, w: Math.min(w, width), h: Math.min(h, height) }));
+    }
     p.width = width;
     p.height = height;
   });
@@ -1354,6 +1640,7 @@ function startText(l, object, isNew) {
   placeEditor();
   requestRender();
   editor.focus({ preventScroll: true });
+  tellDirty();
 }
 
 function placeEditor() {
@@ -1389,6 +1676,7 @@ function finishText() {
   }
   if (ui.tool === 'select' && text.trim()) ui.selection = { layerId: edit.layerId, id: edit.id };
   refresh();
+  tellDirty();
 }
 
 editor.addEventListener('input', placeEditor);
@@ -1431,6 +1719,13 @@ view.addEventListener('pointerdown', (event) => {
     drag = { id, kind: 'pan', x: event.clientX, y: event.clientY };
   } else if (wasEditing) {
     return;
+  } else if (ui.tool === 'hide') {
+    if (right) return;
+    if (send.busy) {
+      toast('Wait until the send is done, then hide.');
+      return;
+    }
+    drag = { id, kind: 'hide', from: point, rect: null };
   } else if (ui.tool === 'pick') {
     pickColor(point, right ? 2 : 1);
     return;
@@ -1535,6 +1830,8 @@ view.addEventListener('pointermove', (event) => {
     drag.x = event.clientX;
     drag.y = event.clientY;
     ui.fitted = false;
+  } else if (drag.kind === 'hide') {
+    drag.rect = hideRect(page(), drag.from, point);
   } else if (drag.kind === 'area') {
     const p = page();
     const x1 = Math.round(clamp(Math.min(point.x, drag.from.x), 0, p.width));
@@ -1599,7 +1896,13 @@ function endDrag(event) {
   const done = drag;
   drag = null;
   let placed = null; // a number just put down, whose text is asked for
-  if (done.kind === 'lift' && (done.dx || done.dy)) {
+  if (done.kind === 'hide') {
+    // Only a button let go over the picture hides, and not for a slip of the hand.
+    if (event && event.type === 'pointerup' && done.rect) {
+      const to = toPage(event);
+      if (Math.hypot(to.x - done.from.x, to.y - done.from.y) * ui.zoom >= px(4)) hideArea(hideRect(page(), done.from, to));
+    }
+  } else if (done.kind === 'lift' && (done.dx || done.dy)) {
     const l = page().layers.find((x) => x.id === done.live.layerId);
     const a = done.area;
     const key = canvasImage(done.canvas);
@@ -1813,6 +2116,7 @@ function refreshOptions() {
   $('shape-style').value = object && (kind === 'box' || kind === 'ellipse')
     ? (!object.fill ? 'outline' : object.outline === false ? 'filled' : 'both') : ui.shapeStyle;
   $('tolerance-label').hidden = ui.tool !== 'fill';
+  $('hide-hint').hidden = ui.tool !== 'hide';
   $('tolerance').value = ui.tolerance;
   $('tolerance-value').textContent = String(ui.tolerance);
   const recent = ui.recent.filter((c) => hexToRgb(c));
@@ -2823,7 +3127,17 @@ let lastSaved = '';
 
 const dirty = () => changeSeq !== savedSeq;
 
+let toldDirty = false; // what the window was last told, for when Windows signs out
+
+function tellDirty() {
+  const unsaved = dirty() || Boolean(conflict) || Boolean(textEdit); // a text box holds what is typed
+  if (unsaved === toldDirty || !(bridge() && bridge().page_dirty)) return;
+  toldDirty = unsaved;
+  bridge().page_dirty(bridgeToken(), unsaved);
+}
+
 function showSaveState() {
+  tellDirty();
   const state = $('save-state');
   let text = doc.revision ? 'Saved' : 'New';
   if (saving && !saveError) text = 'Saving';
@@ -2873,13 +3187,24 @@ function namedPages(pages, sketchId) {
 async function uploadImages(sketchId, pages) {
   for (const key of imageKeys(pages)) {
     const entry = images.get(key);
-    if (!entry || entry.remote[sketchId]) continue;
+    if (!entry || (entry.remote[sketchId] && !entry.missing.has(sketchId))) continue;
     if (!entry.blob) {
       const response = await fetch(entry.url);
       if (!response.ok) throw new Error('A picture could not be read back to save it.');
       entry.blob = await response.blob();
     }
     entry.remote[sketchId] = await uploadBlob(sketchId, entry.blob);
+    entry.missing.delete(sketchId);
+  }
+}
+
+// After a save that kept no copies: what the file does not hold is no longer on the server, and is
+// sent again if undo brings it back.
+function forgetPictures(sketchId, pages) {
+  const held = imageKeys(pages);
+  for (const entry of images.values()) {
+    const name = entry.remote[sketchId];
+    if (name && !held.has(name)) entry.missing.add(sketchId);
   }
 }
 
@@ -2897,10 +3222,13 @@ const CONFLICTS = {
   readonly: 'This sketch cannot be written where it is, so your changes are not saved. Save a copy in Sketches.',
 };
 
+// Said with a save that did not happen, where the file still holds what was hidden here.
+const unsavedHide = () => ((doc.hidSeq || 0) > savedSeq ? STILL_IN_FILE : '');
+
 function showConflict(kind) {
   conflict = kind;
   clearTimeout(saveTimer);
-  $('banner-text').textContent = CONFLICTS[kind];
+  $('banner-text').textContent = CONFLICTS[kind] + unsavedHide();
   $('btn-load-newer').hidden = kind !== 'changed';
   $('banner').hidden = false;
   showSaveState();
@@ -2908,7 +3236,7 @@ function showConflict(kind) {
 
 // A save that failed, and is being tried again: a copy can be saved meanwhile.
 function showFailed(message) {
-  $('banner-text').textContent = `Not saved: ${message} It is being tried again.`;
+  $('banner-text').textContent = `Not saved: ${message} It is being tried again.${unsavedHide()}`;
   $('btn-load-newer').hidden = true;
   $('banner').hidden = false;
 }
@@ -2935,7 +3263,9 @@ async function saveOnce() {
   if (!target.id) target.id = (await sendJson('/api/sketches', 'POST', {})).id;
   await uploadImages(target.id, pages);
   const content = { title, named: target.named, notes, pages: namedPages(pages, target.id) };
-  const put = () => sendJson(`/api/sketches/${target.id}`, 'PUT', { ...content, revision: target.revision, stamp: target.stamp, at: target.at });
+  // Not while a send has pictures on their way.
+  const scrub = Boolean(target.scrub) && !send.uploading;
+  const put = () => sendJson(`/api/sketches/${target.id}`, 'PUT', { ...content, revision: target.revision, stamp: target.stamp, at: target.at, scrub });
   let answer;
   try {
     try {
@@ -2960,6 +3290,7 @@ async function saveOnce() {
   const ours = title !== target.named; // the title was changed here
   Object.assign(target, { revision: answer.revision, stamp: answer.stamp, at: answer.at || null, named: answer.title });
   if (doc !== target) return;
+  if (scrub) forgetPictures(target.id, content.pages);
   lastSaved = contentOf({ ...content, title: answer.title });
   savedSeq = seq;
   window.history.replaceState(null, '', `/?sketch=${target.id}`);
@@ -3047,6 +3378,7 @@ function setDoc(next) {
   finishText();
   endDrag();
   clearTimeout(saveTimer);
+  if (doc.scrub) letGo(next.pages); // closing the sketch makes what was hidden final
   doc = next;
   changeSeq = savedSeq = 0;
   retryDelay = 0;
@@ -3080,6 +3412,17 @@ function setDoc(next) {
   pollClaude();
 }
 
+// Lets go of every picture the next sketch does not use, and of the copied area.
+function letGo(pages) {
+  const held = imageKeys(pages);
+  for (const [key, entry] of images) {
+    if (held.has(key)) continue;
+    if (entry.url.startsWith('blob:')) URL.revokeObjectURL(entry.url);
+    images.delete(key);
+  }
+  ui.clip = null;
+}
+
 async function loadSketch(id) {
   const sketch = await api(`/api/sketches/${encodeURIComponent(id)}`);
   lastSaved = contentOf(sketch);
@@ -3094,6 +3437,7 @@ async function loadSketch(id) {
       entry = images.get(key) || addImage(key, blob ? URL.createObjectURL(blob) : url, blob);
     }
     entry.remote[sketch.id] = key;
+    entry.missing.delete(sketch.id);
   }));
   setDoc({ id: sketch.id, title: sketch.title, named: sketch.title, stamp: sketch.stamp, at: sketch.at, readonly: sketch.readonly, repaired: sketch.repaired, revision: sketch.revision, notes: sketch.notes || '', ask: sketch.ask || null, captures: sketch.captures || [], pages });
 }
@@ -3115,6 +3459,7 @@ async function leaveSketch() {
 async function appSave() {
   finishText();
   endDrag();
+  await takeCaptured(); // a picture from the shortcut belongs to this sketch
   // A send marks its pages when it ends, so leaving before then would lose the marks.
   const limit = Date.now() + 15000;
   do {
@@ -3130,6 +3475,83 @@ async function appOpen(id) {
   await appSave();
   for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
   if (id !== doc.id) await loadSketch(id);
+}
+
+// ---- for the window, when it stays by the clock
+
+// Pictures taken with the shortcut become pages of whatever sketch is open when each is ready.
+// One run at a time, and each goes on until none waits, so that none is left or lost.
+let taking = Promise.resolve();
+
+function takeCaptured() {
+  const run = taking.then(addCaptured);
+  taking = run.catch(() => {});
+  return run;
+}
+
+async function addCaptured() {
+  if (!(bridge() && bridge().capture_pending)) return;
+  for (;;) {
+    const { pictures } = await bridge().capture_pending(bridgeToken());
+    if (!pictures || !pictures.length) return;
+    for (const picture of pictures) {
+      try {
+        const blob = await (await fetch(`data:image/png;base64,${picture.image}`)).blob();
+        const entry = await addBlob(blob);
+        let { name } = picture;
+        if (picture.numbered) { // a window: its program and the first number no page has
+          let n = 1;
+          while (doc.pages.some((p) => p.name === `${picture.name} ${n}`)) n += 1;
+          name = `${picture.name} ${n}`;
+        }
+        addPages([makePage(name, entry.img.naturalWidth, entry.img.naturalHeight, entry.key)]);
+        setTool('pin');
+      } catch (error) {
+        captureFailed(`A capture could not be added: ${error.message}`);
+      }
+    }
+  }
+}
+
+const pause = () => new Promise((resolve) => setTimeout(resolve, 200));
+
+// Said in a box that stays until it is read, once no other is open.
+let saying = Promise.resolve();
+
+function captureFailed(why) {
+  saying = saying.then(async () => {
+    while (document.querySelector('dialog[open]')) await pause();
+    await question(why, [['OK', true]]);
+  });
+}
+
+// Called by the window. With a dialog open, or a send running, the picture waits.
+async function appCaptured() {
+  try {
+    while (document.querySelector('dialog[open]') || send.busy) await pause();
+    finishText();
+    endDrag();
+    await takeCaptured();
+  } catch (error) {
+    captureFailed(`A capture could not be added: ${error.message}`);
+  }
+}
+
+// Closing to the clock makes what was hidden final, as closing did.
+function appToClock() {
+  if (!doc.scrub) return;
+  undoStack.length = redoStack.length = 0;
+  layerCache.clear();
+  letGo(doc.pages);
+  refresh();
+  refreshPages();
+}
+
+// The window is back from the clock: catch up at once.
+function appShown() {
+  pollClaude();
+  checkFile();
+  render();
 }
 
 $('btn-load-newer').addEventListener('click', async () => {
@@ -3316,6 +3738,8 @@ function showBridgeButtons() {
   refreshCaptures();
   readClaude();
   pollClaude(); // at once, not at the next round
+  checkShortcut();
+  appCaptured(); // one taken while the page was loading
 }
 
 function showArea(shown) {
@@ -4112,6 +4536,12 @@ async function sendSketch(ticked) {
     if (!sketch.id) markDirty();
     await flush();
     if (doc !== sketch) throw new Error('the sketch was closed before it could be sent.');
+    // Another tab may have hidden something since this one last saved: nothing old may go out.
+    if (sketch.revision && (await api(`/api/sketches/${sketch.id}/state`)).stamp !== sketch.stamp) {
+      showConflict('changed');
+      throw new Error(CONFLICTS.changed);
+    }
+    send.uploading = true;
     await uploadImages(sketch.id, pages);
     await picturesReady(chosen);
     const request = {
@@ -4127,17 +4557,22 @@ async function sendSketch(ticked) {
     const prints = chosen.map(fingerprint);
     for (const p of chosen) {
       const base = baseLayer(p);
-      const original = base ? images.get(base.image).remote[sketch.id] : null;
+      const original = await originalOf(sketch.id, p, base);
       const marked = isMarked(p);
       const drawn = marked || !original ? await uploadBlob(sketch.id, await canvasBlob(flattenOnce(p))) : null;
-      request.pages.push({ id: p.id, name: p.name, note: p.note || '', marked, drawn, original, layers: p.layers.filter((l) => l.visible && l !== base).map((l) => l.name), pins: pinsOf(p) });
+      const pins = pinsOf(p);
+      const near = ui.closeups ? await makeCloseups(sketch.id, p, pins) : {};
+      request.pages.push({ id: p.id, name: p.name, note: p.note || '', marked, drawn, original, layers: p.layers.filter((l) => l.visible && l !== base).map((l) => l.name), pins, ...near });
     }
     const answer = to.start
       ? await askClaude('claude_start', sketch.id, { choice, notes, pages: request.pages, folder: send.project, name: $('session-name').value, auto: startsItself(), remote: Boolean(send.remote) })
       : request.session
         ? await askClaude('claude_send', sketch.id, request)
         : await sendJson(`/api/sketches/${sketch.id}/send`, 'POST', request);
-    const many = chosen.length ? `${chosen.length} screenshot${chosen.length === 1 ? '' : 's'}` : 'your answer with no screenshots';
+    send.uploading = false;
+    const counted = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
+    const close = request.pages.reduce((n, page) => n + (page.closeups || []).length, 0);
+    const many = chosen.length ? `${counted(chosen.length, 'screenshot')}${close ? `, ${counted(close, 'close-up')}` : ''}` : 'your answer with no screenshots';
     if (answer.start) {
       send.last = { sketch: sketch.id, number: answer.send, many, name: 'a new Claude session', paste: answer.paste, start: answer.start, state: answer.state, problem: answer.problem };
       $('session-name').value = '';
@@ -4174,7 +4609,12 @@ async function sendSketch(ticked) {
   } catch (error) {
     $('send-result').textContent = `Not sent: ${error.message}`;
   } finally {
-    send.busy = false;
+    send.busy = send.uploading = false;
+    // Saved once more now that nothing is on its way, so that a Redo made meanwhile, and what the
+    // send itself uploaded, leave no copy of a hidden picture behind.
+    if (sketch.scrub && doc === sketch && !sketch.readonly) markDirty();
+    if (sketch.offerPage && doc === sketch) offerRemoveSent(sketch, sketch.offerPage).catch((error) => toast(error.message));
+    delete sketch.offerPage;
     refreshPages(); // the sent marks, and the buttons
     pollClaude();
   }
@@ -4210,6 +4650,79 @@ $('btn-paste-copy').addEventListener('click', async () => {
     $('paste-line').select();
     toast('Press Ctrl+C to copy the selected line.');
   }
+});
+
+// ---------------------------------------------------------------- options
+
+const SHORTCUT_KEYS = ['PrintScreen', ...Array.from({ length: 11 }, (_, i) => `F${i + 1}`), ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'];
+const SHORTCUT_MODS = ['Ctrl', 'Shift', 'Alt'];
+
+// What the window holds; the rows are only there in the window.
+let shortcutNow = ''; // the one the window holds
+
+const shortcutTicked = () => [...SHORTCUT_MODS.filter((mod) => $(`opt-${mod}`).checked), $('opt-key').value].join('+');
+
+function showOptions(found) {
+  $('opt-window').hidden = !found;
+  if (!found) return;
+  $('opt-error').textContent = found.error || found.problem || found.note || '';
+  if (found.error) return;
+  const names = found.shortcut.split('+');
+  const key = names.pop();
+  $('opt-shortcut-on').checked = found.shortcut_on;
+  for (const mod of SHORTCUT_MODS) $(`opt-${mod}`).checked = names.includes(mod);
+  $('opt-key').value = key;
+  shortcutNow = found.shortcut;
+  $('opt-use').disabled = true;
+  for (const id of ['opt-key', ...SHORTCUT_MODS.map((mod) => `opt-${mod}`)]) $(id).disabled = !found.shortcut_on;
+  $('opt-keep').checked = found.keep;
+  $('opt-startup').checked = found.startup;
+  $('opt-startup').disabled = !found.startup_offered || !found.keep;
+}
+
+async function setOptions(changes) {
+  const found = await bridge().options_set(bridgeToken(), changes);
+  if (!found.error) return showOptions(found);
+  // Show what is really set, under why it was not changed.
+  showOptions(await bridge().options_get(bridgeToken()));
+  $('opt-error').textContent = found.error;
+}
+
+async function openOptions() {
+  finishText();
+  if (document.querySelector('dialog[open]')) return;
+  $('opt-closeups').checked = ui.closeups;
+  showOptions(null);
+  $('dlg-options').showModal();
+  $('btn-options-close').focus();
+  if (bridge() && bridge().options_get) showOptions(await bridge().options_get(bridgeToken()));
+}
+
+// The shortcut another program has is asked about when the window is first there to ask in.
+let shortcutAsked = false;
+
+async function checkShortcut() {
+  if (shortcutAsked || !(bridge() && bridge().options_get)) return;
+  const found = await bridge().options_get(bridgeToken());
+  if (shortcutAsked || !found.problem || document.querySelector('dialog[open]')) return;
+  shortcutAsked = true;
+  openOptions();
+}
+
+$('opt-key').replaceChildren(...SHORTCUT_KEYS.map((key) => new Option(key === 'PrintScreen' ? 'Print Screen' : key, key)));
+for (const id of ['opt-key', ...SHORTCUT_MODS.map((mod) => `opt-${mod}`)]) {
+  $(id).addEventListener('change', () => { $('opt-use').disabled = shortcutTicked() === shortcutNow; });
+}
+$('opt-use').addEventListener('click', () => setOptions({ shortcut: shortcutTicked() }));
+for (const [id, name] of [['opt-shortcut-on', 'shortcut_on'], ['opt-keep', 'keep'], ['opt-startup', 'startup']]) {
+  $(id).addEventListener('change', () => setOptions({ [name]: $(id).checked }));
+}
+
+$('btn-options').addEventListener('click', openOptions);
+$('btn-options-close').addEventListener('click', () => $('dlg-options').close());
+$('opt-closeups').addEventListener('change', () => {
+  ui.closeups = $('opt-closeups').checked;
+  store('closeups', ui.closeups);
 });
 
 // ---------------------------------------------------------------- top bar, tools and keys
@@ -4343,8 +4856,8 @@ document.addEventListener('keydown', (event) => {
       focusNumber(wait.object.id);
       return;
     }
-    if (drag && drag.kind === 'draw' && drag.live.objects[0].type === 'pin') {
-      drag = null; // the pin being placed is dropped
+    if (drag && (drag.kind === 'hide' || (drag.kind === 'draw' && drag.live.objects[0].type === 'pin'))) {
+      drag = null; // the pin being placed, or the area to hide, is dropped
       requestRender();
       return;
     }
@@ -4416,6 +4929,7 @@ async function showNotices() {
 }
 
 async function start() {
+  $('hide-hint').textContent = HIDE_HINT;
   $('quick').replaceChildren(...QUICK_COLORS.map(swatch));
   $('ui-size').value = String(ui.uiSize);
   setStripHeight(Number(readStored('stripHeight', 11)) || 11);

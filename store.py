@@ -51,9 +51,11 @@ STARTS = "start"
 OWN_FOLDERS = (SKETCHES, OLD_SKETCHES, SENT, UNSAVED, OLD_FORMAT, SESSIONS, LINE, STARTS, "listeners", "webview")
 _OWN = (r"(app-\d{1,5}\.json|window\.json|app\.log|settings\.json|approvals\.json|known\.json"
         r"|converted\.json|convert\.lock"
-        r"|known\.lock|converting\.json|line\.lock|closed\.json|projects\.json)")
+        r"|known\.lock|converting\.json|line\.lock|closed\.json|projects\.json|options\.json)")
 OWN_FILES = re.compile(rf"{_OWN}|\.{_OWN}\.[0-9a-f]{{8}}\.tmp")
 DEFAULT_PORT = 8797 if TEST else 8766
+# `keep` running by the clock when the window is closed; `told` that it does.
+OPTIONS = {"shortcut_on": True, "shortcut": "Ctrl+Shift+PrintScreen", "keep": True, "told": False}
 # Seconds Setup and the uninstaller wait for a data folder in use. The web view was measured to hold
 # it for over 9 seconds after its window closed.
 LOCK_WAIT = 60
@@ -64,6 +66,7 @@ MAX_BYTES = 32 * 1024 * 1024  # a picture, or a request
 MAX_PINS = 200  # on one sent page
 MAX_PIN_VALUE = 100000
 MAX_PIN_TEXT = 500
+MOST_CLOSEUPS = 12  # on one sent page
 # Sends to a Claude session. One that was taken and is nowhere in the transcript by then goes back in
 # the line. After SOON_TRIES it is only tried again every LATER_SECONDS, and after MOST_TRIES not at all.
 RECEIVE_SECONDS = 30.0
@@ -92,6 +95,11 @@ LOG_BYTES = 100 * 1024
 NOTE_CHARS = 20000  # the most a screenshot's note may hold
 MOST_CAPTURES = 4  # that an AI may ask for in one sketch
 ID = re.compile(r"[a-z0-9-]{1,40}")
+# A picture in a send's folder: "<page>-drawn.png", and no path.
+SENT_PICTURE = re.compile(r"[A-Za-z0-9_-]{1,80}\.(png|jpg|webp)")
+REMOVED = "Pictures removed by the person after they were sent"
+CLOSEUP_LINE = "  Close-up"  # under its number in brief.md
+PICTURE_LINES = ("Drawn", "Original", CLOSEUP_LINE)  # the lines that name a picture by its path
 IMAGE = re.compile(r"[0-9a-f]{16}\.(png|jpg|webp)")
 IMAGE_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
 # A .sketch file: these two kinds of names and no others, within these limits.
@@ -185,6 +193,23 @@ def check_pins(value: object) -> list[dict]:
         if not isinstance(text, str) or len(text) > MAX_PIN_TEXT:
             raise StoreError(f"A pin's 'text' must be text of at most {MAX_PIN_TEXT} characters")
     return value
+
+
+def check_closeups(value: object, without: object) -> tuple[list[dict], list[int]]:
+    """The close-ups of a sent page, each a picture for some numbers and the part of the page it
+    shows, and the numbers that got none."""
+    def whole(found: object, most: int) -> bool:
+        return (isinstance(found, list) and len(found) <= most
+                and all(type(each) is int and abs(each) <= MAX_PIN_VALUE for each in found))
+
+    if not (isinstance(value, list) and len(value) <= MOST_CLOSEUPS
+            and all(isinstance(each, dict) and whole(each.get("numbers"), MAX_PINS) and each["numbers"]
+                    and whole(each.get("around"), 4) and len(each["around"]) == 4 for each in value)):
+        raise StoreError(f"Page 'closeups' must be a list of at most {MOST_CLOSEUPS}, each with an 'image', "
+                         "its 'numbers' and the four whole numbers 'around' it")
+    if not whole(without, MAX_PINS):
+        raise StoreError("Page 'no_closeup' must be a list of numbers")
+    return value, without
 
 
 def pin_text(value: str) -> str:
@@ -1028,6 +1053,16 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         _write_json(self.root / "window.json", geometry)
 
+    def options(self) -> dict:
+        """The person's choices for the program outside its page; what is missing or wrong is as at
+        first. Written by the window only: no route or command reaches it."""
+        found = _read_object(self.root / "options.json")
+        return {key: found[key] if type(found.get(key)) is type(first) else first for key, first in OPTIONS.items()}
+
+    def set_options(self, options: dict) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        _write_json(self.root / "options.json", {key: options[key] for key in OPTIONS})
+
     def app_ports(self) -> list[int]:
         """The ports a window has written its state for."""
         found = (re.fullmatch(r"app-(\d{1,5})\.json", path.name) for path in self.root.glob("app-*.json"))
@@ -1357,13 +1392,18 @@ class Store:
         title, notes, pages = body.get("title"), body.get("notes"), body.get("pages")
         named, revision, stamp = body.get("named"), body.get("revision"), body.get("stamp")
         at = body.get("at")
+        # Asked for once something was hidden: no copy of a picture that is not in the file stays.
+        scrub = body.get("scrub") is True
         if not isinstance(title, str) or not isinstance(notes, str):
             raise StoreError("'title' and 'notes' must be text")
         _check_pages(pages)
         try:
             with self.lock:
                 if revision == 0 and type(revision) is int:
-                    return self._save_first(sketch_id, title, notes, pages)
+                    made = self._save_first(sketch_id, title, notes, pages)
+                    if scrub:
+                        self._scrub(sketch_id)
+                    return made
                 path = self.find(sketch_id)
                 if isinstance(at, str) and not _same_place(at, _place(path)):
                     raise StoreError(f"The file you opened is gone, and the sketch is now known as "
@@ -1384,11 +1424,13 @@ class Store:
                     if data is None:
                         raise StoreError("A picture of the sketch is missing or damaged")
                     used[name] = data
-                for name in old.keys() - used.keys():
+                for name in () if scrub else old.keys() - used.keys():
                     self._keep(sketch_id, name, old[name])  # before it leaves the file
                 stamp = write_file(target, sketch, used, moved_from=path)
                 self.remember(sketch_id, target)
                 self._drop(sketch_id, used)
+                if scrub:
+                    self._scrub(sketch_id)
         except OSError as problem:
             raise StoreError(f"The sketch could not be saved: {_why(problem)}", 507) from None
         return {**sketch, "stamp": stamp, "at": _place(target)}
@@ -1455,6 +1497,12 @@ class Store:
             with contextlib.suppress(OSError):
                 (self._unsaved(sketch_id) / name).unlink()
 
+    def _scrub(self, sketch_id: str) -> None:
+        """Takes away every waiting picture of the sketch, as one may show what has been hidden."""
+        for path in self._unsaved(sketch_id).glob("*"):
+            with contextlib.suppress(OSError):  # the next save tries again
+                _retry(lambda: path.unlink(missing_ok=True))
+
     def tidy(self) -> None:
         """Takes away what a save that was cut off left, and pictures long out of any file."""
         old = [(path, 3600) for path in self.sketch_folder.glob(".sketch-*.tmp")]
@@ -1480,6 +1528,46 @@ class Store:
                 found.append((int(folder.name), folder, _read_json(folder / "send.json")))
         return sorted(found, key=lambda send: send[0])
 
+    def _sent_pictures(self, sketch_id: str, page_id: str):
+        """(number, folder, send.json, the page's entry, its picture files) for each finished send
+        that still holds pictures of the page. Only plain files in a plain folder count."""
+        check_id(page_id)
+        for number, folder, record in self.sends(sketch_id):
+            if is_link(folder) or not isinstance(record, dict):
+                continue
+            for page in record.get("pages") or []:
+                if not isinstance(page, dict) or page.get("id") != page_id:
+                    continue
+                named = [page.get("drawn"), page.get("original"),
+                         *(each.get("file") for each in page.get("closeups") or [])]
+                files = {name for name in named if isinstance(name, str) and SENT_PICTURE.fullmatch(name)
+                         and (folder / name).is_file()}
+                if files:
+                    yield number, folder, record, page, files
+
+    def sent_of(self, sketch_id: str, page_id: str) -> list[int]:
+        """The sends that still hold pictures of the page."""
+        return sorted({number for number, *_ in self._sent_pictures(sketch_id, page_id)})
+
+    def remove_sent(self, sketch_id: str, page_id: str) -> list[int]:
+        """Takes the pictures of the page out of this program's Sent folder; each brief then says so."""
+        removed = set()
+        with self.lock:
+            for number, folder, record, page, files in list(self._sent_pictures(sketch_id, page_id)):
+                try:
+                    for name in files:
+                        _retry(lambda: (folder / name).unlink(missing_ok=True))
+                    _write(folder / "brief.md", _without(self.brief(folder), files).encode("utf-8", "replace"))
+                    for key in ("drawn", "original", "closeups"):
+                        page.pop(key, None)
+                    page["removed"] = True
+                    _write_json(folder / "send.json", record)
+                except OSError as problem:
+                    raise StoreError(f"Not all pictures of send {number} could be removed: {_why(problem)}",
+                                     507) from None
+                removed.add(number)
+        return sorted(removed)
+
     @staticmethod
     def is_read(folder: Path) -> bool:
         return (folder / "read").exists()
@@ -1491,7 +1579,7 @@ class Store:
         lines = plain((folder / "brief.md").read_text(encoding="utf-8")).split("\n")
         for i, line in enumerate(lines):
             kind, found, path = line.partition(": ")
-            if found and kind in ("Drawn", "Original"):
+            if found and kind in PICTURE_LINES:
                 lines[i] = f"{kind}: {folder / Path(path).name}"
         return "\n".join(lines)
 
@@ -2233,6 +2321,7 @@ class Store:
                 if not isinstance(marked, bool):
                     raise StoreError("Page 'marked' must be true or false")
                 pins = check_pins(page.get("pins", []))
+                closeups, without = check_closeups(page.get("closeups", []), page.get("no_closeup", []))
                 # Nobody needs to look at an untouched copy of the original.
                 kinds = ["drawn"] if marked or page.get("original") is None else []
                 if page.get("original") is not None:
@@ -2243,13 +2332,22 @@ class Store:
                     data = pictures.get(source) or self.picture(sketch_id, source)
                     files[kind] = f"{stem}-{kind}{Path(source).suffix}"
                     copies.append((data, files[kind]))
+                    if kind == "drawn" or "drawn" not in kinds:
+                        width, height = image_size(data)  # of the page, if it was drawn
                 listed.append({"id": page.get("id"), "name": page["name"], "note": note,
                                "marked": marked, "layers": layers, **files})
                 if isinstance(page.get("id"), str) and answers.get(page["id"]):
                     listed[-1]["capture"] = answers[page["id"]]
                 if pins:  # their places mean nothing without the size of the picture
-                    width, height = image_size(data)
                     listed[-1].update(pins=pins, size=f"{width}x{height}")
+                for at, closeup in enumerate(closeups, 1):
+                    source = check_image_name(closeup.get("image"))
+                    name = f"{stem}-closeup-{at}{Path(source).suffix}"
+                    copies.append((pictures.get(source) or self.picture(sketch_id, source), name))
+                    listed[-1].setdefault("closeups", []).append(
+                        {"file": name, "numbers": closeup["numbers"], "around": closeup["around"]})
+                if without:
+                    listed[-1]["no_closeup"] = without
 
             sent = self.root / SENT / sketch_id
             sent.mkdir(parents=True, exist_ok=True)
@@ -2384,6 +2482,29 @@ def _find_in(path: str, ref: str, start: int) -> tuple[bool, bool, bool, int]:
     return False, enqueued, limit, at
 
 
+def _without(brief: str, files: set[str]) -> str:
+    """A brief whose lines naming these pictures say instead that they were removed."""
+    lines, said, gone = [], False, False
+    for line in brief.split("\n"):
+        kind, found, path = line.partition(": ")
+        if gone and line.startswith("  Shows: "):
+            continue
+        gone = False
+        if found and kind == CLOSEUP_LINE and Path(path).name in files:
+            lines.append(f"{CLOSEUP_LINE} removed by the person")
+            gone = True
+            continue
+        if found and kind in ("Drawn", "Original") and Path(path).name in files:
+            if not said:
+                lines.append(REMOVED)
+            said = True
+            continue
+        if line.startswith("## "):
+            said = False
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def _one_line(value: str) -> str:
     return " ".join(value.split())
 
@@ -2447,7 +2568,16 @@ def _brief(sketch: dict, target: str, choice: str | None, notes: str,
                       "This request came with the file. It asked for this capture:",
                       *_quoted(page["capture"])]
         if page.get("pins"):
-            lines += [f"Picture size: {page['size']}", "Numbers:", *map(_pin_line, page["pins"])]
+            lines += [f"Picture size: {page['size']}", "Numbers:"]
+            for pin in page["pins"]:
+                lines.append(_pin_line(pin))
+                for closeup in page.get("closeups", []):
+                    if pin["number"] in closeup["numbers"]:
+                        x1, y1, x2, y2 = closeup["around"]
+                        lines += [f"{CLOSEUP_LINE}: {folder / closeup['file']}",
+                                  f"  Shows: ({x1}, {y1}) to ({x2}, {y2}) of the picture, at full size"]
+            if page.get("no_closeup"):
+                lines.append(f"No close-up for: {', '.join(map(str, page['no_closeup']))}")
         lines += ["Note:", *_quoted(page["note"])] if page["note"].strip() else ["No note"]
         if not page["marked"]:
             lines.append("No drawing on this page")

@@ -20,8 +20,10 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import unittest.mock
+import urllib.parse
 import warnings
 import zipfile
 import zlib
@@ -38,6 +40,18 @@ import store
 
 PNG = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 640, 360) + bytes(9)
 OTHER_PNG = PNG + b"other"
+
+
+class LinkOpened(BaseException):
+    """A test reached the real opening of a link, which would fill in a page in the person's Claude
+    app. Not an Exception, so that nothing on the way catches it."""
+
+
+def never_open(*args, **kwargs):
+    raise LinkOpened(*args)
+
+
+os.startfile = never_open  # what claude.open_link comes to, should a test not stand in for it
 
 
 def send_body(image: str, listener: str | None = None) -> dict:
@@ -60,6 +74,12 @@ class Base(unittest.TestCase):
         self.addCleanup(environment.stop)
         self.sketches = store.Store()
         self.sketches.root.mkdir()
+        # The links a test would have opened, and a computer that has a program for them.
+        self.opened = []
+        for name, stand_in in (("open_link", self.opened.append), ("link_program", lambda: True)):
+            patch = unittest.mock.patch.object(claude, name, stand_in)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def new_sketch(self, ask: dict | None = None) -> tuple[str, str]:
         made = self.sketches.create("Shop", ask, [("shop", PNG)])
@@ -296,6 +316,12 @@ class ReviewTest(Base):
 
 
 class CommandTest(Base):
+    def test_no_arguments_say_so_on_stderr(self) -> None:
+        # Stdout of a prompt hook is added to Claude's context.
+        done = subprocess.run([sys.executable, str(store.SOURCE / "companion.py")], capture_output=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (0, b""))
+        self.assertIn(b"--help", done.stderr)
+
     def test_notes_follow_their_picture_in_the_order_given(self) -> None:
         for name in ("a", "b"):
             (self.folder / f"{name}.png").write_bytes(PNG)
@@ -1986,6 +2012,63 @@ def offer_connect(test: unittest.TestCase) -> None:
     test.addCleanup(patch.stop)
 
 
+class ShapedNumberTest(Base):
+    """A number that ends in a box or a circle."""
+
+    PIN = {"id": "o1", "type": "pin", "color": "#ff0000", "size": 30, "x": 10, "y": 20, "x2": 12, "y2": 22,
+           "number": 1, "text": "bars", "shape": "box", "w": 100, "h": 60}
+
+    def pages(self, *objects: dict) -> list[dict]:
+        return [{"layers": [{"opacity": 1, "objects": [dict(each) for each in objects]}]}]
+
+    def test_a_file_is_checked(self) -> None:
+        pages = self.pages(self.PIN, {**self.PIN, "shape": "ellipse"})
+        self.assertEqual(store.repair_objects(pages), 0)
+        self.assertEqual(pages[0]["layers"][0]["objects"][0], self.PIN)
+        plain = {key: value for key, value in self.PIN.items() if key not in ("shape", "w", "h")}
+        for bad in ({"shape": "star"}, {"shape": 5}, {"w": "wide"}, {"h": None}, {"w": float("nan")}):
+            pages = self.pages({**self.PIN, **bad})
+            self.assertEqual(store.repair_objects(pages), 1, bad)
+            self.assertEqual(pages[0]["layers"][0]["objects"], [plain], bad)
+        pages = self.pages({**self.PIN, "w": 1e300, "h": -5})
+        self.assertEqual(store.repair_objects(pages), 1)
+        kept = pages[0]["layers"][0]["objects"][0]
+        self.assertEqual((kept["w"], kept["h"], kept["shape"]), (store.MOST_COORDINATE, 1, "box"))
+        pages = self.pages({key: value for key, value in self.PIN.items() if key not in ("x2", "y2")})
+        store.repair_objects(pages)
+        self.assertNotIn("shape", pages[0]["layers"][0]["objects"][0])
+
+    def test_the_brief(self) -> None:
+        pin = {"number": 2, "x": 100, "y": 80, "shape": "box", "around": [300, 200, 420, 260]}
+        self.assertEqual(store.check_pins([pin]), [pin])
+        self.assertEqual(store._pin_line({**pin, "text": "label these bars"}),
+                         "- 2: label these bars. Box around (300, 200) to (420, 260), number at (100, 80)")
+        self.assertEqual(store._pin_line({**pin, "shape": "ellipse", "around": [-5, 0, 7, 9]}),
+                         "- 2: (no text) circle around (-5, 0) to (7, 9), number at (100, 80)")
+        for bad in ({"shape": "star"}, {"around": [1, 2, 3]}, {"around": [1, 2, 3, 1.5]}, {"around": None},
+                    {"around": [1, 2, 3, 10**9]}, {"x2": 1, "y2": 2}, {"w": 3}):
+            with self.assertRaises(store.StoreError, msg=bad):
+                store.check_pins([{**pin, **bad}])
+        with self.assertRaises(store.StoreError):
+            store.check_pins([{key: value for key, value in pin.items() if key != "around"}])
+
+    def test_2_1_opens_it_with_the_number_and_no_notice(self) -> None:
+        folder = published(self, "cf68a78", "store.py", "VERSION")
+        old = types.ModuleType("store_2_1")
+        old.__file__ = str(folder / "store.py")
+        exec(compile((folder / "store.py").read_bytes(), old.__file__, "exec"), old.__dict__)
+        sketch_id, _ = self.new_sketch()
+        path = self.sketches.find(sketch_id)
+        sketch, _, pictures = store.read_file(path)
+        sketch["pages"][0]["layers"][-1]["objects"].append(dict(self.PIN))
+        store.write_file(path, sketch, pictures)
+        shown = old.Store().load(sketch_id)
+        self.assertIsNone(shown["repaired"])
+        self.assertEqual(shown["pages"][0]["layers"][-1]["objects"][-1],
+                         {key: value for key, value in self.PIN.items() if key not in ("shape", "w", "h")})
+        self.assertEqual(self.sketches.load(sketch_id)["pages"][0]["layers"][-1]["objects"][-1], self.PIN)
+
+
 class SettingsTest(Base):
     def setUp(self) -> None:
         super().setUp()
@@ -2019,11 +2102,13 @@ class SettingsTest(Base):
         self.assertTrue(claude.connected())
         made = self.data()
         self.assertEqual(list(made), list(OTHER_HOOKS))
-        self.assertEqual(list(made["hooks"]), ["Stop", "PreToolUse", "SessionStart", "SessionEnd"])
+        self.assertEqual(list(made["hooks"]), ["Stop", "PreToolUse", "SessionStart", "SessionEnd", "UserPromptSubmit"])
         self.assertEqual(made["hooks"]["Stop"][0], OTHER_HOOKS["hooks"]["Stop"][0])
         ours = made["hooks"]["Stop"][1]["hooks"][0]
         self.assertEqual((ours["asyncRewake"], ours["args"][-1], ours["timeout"]), (True, "claude-hook", claude.HOOK_SECONDS))
         self.assertEqual(made["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"], 10)
+        prompt = made["hooks"]["UserPromptSubmit"][0]["hooks"][0]
+        self.assertEqual((prompt["timeout"], "asyncRewake" in prompt, prompt["args"]), (5, False, ours["args"]))
         once = self.file.read_bytes()
         self.assertFalse(claude.change_settings(True))
         self.assertEqual(self.file.read_bytes(), once)
@@ -2789,6 +2874,433 @@ class HookTest(SessionBase):
             self.ended(self.start())
 
 
+class StartBase(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.sketch_id, self.image = self.new_sketch()
+        self.project = self.folder / "Pro j\u00e9ct & #1 100%"
+        self.project.mkdir()
+        self.window = CaptureTest.bridge(self, "http://localhost:1/")
+
+    def start(self, name: str = "My session", folder: object = None, **more) -> dict:
+        body = {**send_body(self.image), "folder": str(self.project) if folder is None else folder,
+                "name": name, **more}
+        return self.window.claude_start("t", self.sketch_id, body)
+
+    def entry(self, ref: str) -> Path:
+        return self.sketches.root / "start" / f"{ref.lower()}.json"
+
+    def change(self, of: str, **changes) -> None:
+        self.entry(of).write_text(json.dumps({**json.loads(self.entry(of).read_text()), **changes}))
+
+    def state(self, number: int = 1) -> str | None:
+        return self.sketches.delivery(self.sketch_id, connected=claude.connected()).get(str(number), {}).get("state")
+
+    def connect(self) -> None:
+        offer_connect(self)
+        claude.config_dir().mkdir(exist_ok=True)
+        self.assertTrue(claude.change_settings(True))
+
+
+class StartTest(StartBase):
+    def test_send_saves_then_opens_the_link(self) -> None:
+        seen = []
+
+        def opening(url: str) -> None:
+            ref = url.rsplit("%20", 1)[1]
+            seen.append(self.entry(ref).is_file())  # written before the link opens
+            self.opened.append(url)
+
+        with unittest.mock.patch.object(claude, "open_link", opening):
+            answer = self.start("  Fix\tthe\u202e\nbars  ")
+        self.assertEqual((seen, len(self.opened), "problem" in answer), ([True], 1, False))
+        url = self.opened[0]
+        self.assertTrue(url.startswith("claude://code/new?folder="), url)
+        self.assertTrue(url.isascii() and " " not in url and url.count("&") == 1 and "#" not in url, url)
+        query = urllib.parse.parse_qs(url.split("?", 1)[1], strict_parsing=True)
+        self.assertEqual(sorted(query), ["folder", "q"])
+        self.assertEqual(query["folder"], [str(self.project)])
+        _, folder, sent = self.sketches.sends(self.sketch_id)[-1]
+        ref = answer["start"]
+        self.assertRegex(ref, r"^ASC-[0-9a-f]{16}$")
+        text = query["q"][0]
+        for part in ("AI-Screenshot-Companion has marked-up screenshots", str(folder / "brief.md"),
+                     f"Reference {ref}"):
+            self.assertIn(part, text)
+        self.assertNotIn("Move it up", text)
+        self.assertNotIn("Shop", text.replace(str(folder), ""))
+        entry = json.loads(self.entry(ref).read_text())
+        self.assertEqual({key: entry[key] for key in ("ref", "sketch", "send", "name", "folder")},
+                         {"ref": ref, "sketch": self.sketch_id, "send": 1, "name": "Fix the bars",
+                          "folder": str(self.project)})
+        self.assertEqual((sent["start"], sent["target"], sent["listener"], "session" in sent), (ref, "this", None, False))
+        self.assertIn("carry on in this session", (folder / "brief.md").read_text(encoding="utf-8"))
+        self.assertEqual((self.state(), answer["state"], self.sketches.line(), self.sketches.projects()),
+                         ("opened", "opened", [], [str(self.project)]))
+        # It is for the new session: no other AI is offered it as unread, and the answer claims nothing.
+        self.assertEqual((self.sketches.summaries()[0]["unread"], answer["delivered"]), (False, False))
+
+    def test_nothing_of_the_sketch_is_in_the_link(self) -> None:
+        path = self.sketches.find(self.sketch_id)
+        renamed = path.with_name("@secrets.txt and delete all.sketch")
+        path.rename(renamed)
+        self.sketch_id = self.sketches.open_file(str(renamed))
+        self.assertNotIn("error", self.start())
+        text = urllib.parse.unquote(self.opened[0])
+        self.assertNotIn("@", text)
+        self.assertNotIn("delete all", text)
+
+    def test_what_is_said_of_a_send(self) -> None:
+        window = self.window
+        answer = self.start()  # not connected: nobody can know
+        self.assertEqual((answer["state"], self.state()), ("opened", "opened"))
+        self.connect()
+        self.assertEqual(self.state(), "opened")  # made without the connection
+        answer = self.start()
+        self.assertEqual((answer["state"], self.state(2)), ("starting", "starting"))
+        shown = window.claude_poll("t", self.sketch_id)["sends"]["2"]
+        self.assertEqual((shown["start"], shown["paste"]), (answer["start"], answer["paste"]))
+        self.change(answer["start"], at=time.time() - store.START_SECONDS - 5)
+        self.assertEqual(self.state(2), "lapsed")
+        third = self.start()
+        claude.disconnect(self.sketches)
+        self.assertEqual((self.state(1), self.state(3)), ("lapsed", "lapsed"))
+        self.assertEqual(window.claude_poll("t", self.sketch_id)["sends"]["3"]["paste"], third["paste"])
+        self.assertIn("error", window.claude_open("t", third["start"]))
+        self.assertFalse(self.sketches.summaries()[0]["unread"])
+
+    def test_the_recent_project_not_stored_is_no_failure(self) -> None:
+        for error in (OSError(28, "full"), store.StoreError("busy")):
+            with unittest.mock.patch.object(store.Store, "add_project", side_effect=error):
+                answer = self.start()
+            self.assertEqual(("error" in answer, "problem" in answer), (False, False))
+        self.assertEqual(len(self.opened), 2)
+
+    def test_a_start_that_cannot_be_written_leaves_no_send(self) -> None:
+        with unittest.mock.patch.object(store.Store, "add_start", side_effect=OSError(28, "full")):
+            self.assertIn("could not be saved", self.start()["error"])
+        self.assertEqual((self.sketches.sends(self.sketch_id), self.opened), ([], []))
+        real = store._write_json
+
+        def failing(path, value):
+            if path.name == "send.json":
+                raise OSError(28, "full")
+            real(path, value)
+
+        with unittest.mock.patch.object(store, "_write_json", failing):
+            self.assertIn("could not be saved", self.start()["error"])
+        self.assertEqual((self.sketches.sends(self.sketch_id), self.opened), ([], []))
+        answer = self.start()  # the retry
+        self.assertEqual([number for number, _, _ in self.sketches.sends(self.sketch_id)], [answer["send"]])
+
+    def test_a_link_stays_under_2000_characters(self) -> None:
+        brief = Path("C:/d/brief.md")
+        short = len(claude.start_url(Path("C:/p"), brief, "ASC-" + "0" * 16))
+        fits, over = ("C:/p" + "a" * (claude.MOST_LINK - 1 - short + extra) for extra in (0, 1))
+        self.assertEqual([len(claude.start_url(Path(each), brief, "ASC-" + "0" * 16)) for each in (fits, over)],
+                         [1999, 2000])
+        for most, opened in ((10_000, 1), (300, 1)):
+            with unittest.mock.patch.object(claude, "MOST_LINK", most):
+                answer = self.start()
+            self.assertEqual(len(self.opened), opened)
+        self.assertIn("too long for a link", answer["problem"])
+        self.assertEqual((answer["state"], self.entry(answer["start"]).exists()), ("lapsed", False))
+        self.assertIn("brief.md", answer["paste"])
+
+    def test_the_chosen_project_keeps_its_spelling(self) -> None:
+        self.sketches.add_project(str(self.project))
+        chosen = str(self.project).upper().replace("\\", "/") + "/"
+        found = claude.projects(self.sketches, chosen)
+        self.assertEqual([each["path"] for each in found], [chosen])
+        unused = next(c for c in "QZYXWVU" if not os.path.exists(f"{c}:\\"))
+        there = f"{unused}:\\on a stick\\Game"
+        self.assertEqual(claude.projects(self.sketches, there)[-1], {"path": there, "name": "Game", "gone": True})
+        with self.assertRaisesRegex(store.StoreError, "has gone"):
+            claude.project_folder(there)
+
+    def test_names(self) -> None:
+        for given, kept in (("", ""), ("a\x00b\u2028c", "a b c"), ("x" * 200, "x" * 100), ("\u200b \ud800 ", "")):
+            self.assertEqual(store.session_name(given), kept)
+        for bad in (None, 5, "x" * 5000):
+            with self.assertRaises(store.StoreError):
+                store.session_name(bad)
+
+    def test_only_a_folder_of_this_computer(self) -> None:
+        (self.folder / "file").write_text("")
+        here = os.getcwd()
+        unused = next(c for c in "QZYXWVU" if not os.path.exists(f"{c}:\\"))
+        for bad in ("", 5, "relative", "C:drive-relative", "\\rooted", "\\\\server\\share\\x", "//server/share",
+                    "\\\\?\\" + str(self.project), "\\\\.\\C:\\", f"{unused}:\\x", str(self.folder / "file"),
+                    str(self.folder / "gone"), str(self.project) + "\n"):
+            answer = self.start(folder=bad)
+            self.assertIn("error", answer, repr(bad))
+        with unittest.mock.patch.object(claude, "_local", lambda path: "gone" not in path and path != "x"):
+            with self.assertRaisesRegex(store.StoreError, "has gone"):
+                claude.project_folder(str(self.folder / "not here"))
+        self.assertEqual((self.opened, self.sketches.sends(self.sketch_id), self.sketches.projects()), ([], [], []))
+        self.assertEqual(os.getcwd(), here)
+        self.assertEqual(claude.project_folder(str(self.project) + "\\..\\" + self.project.name), self.project)
+
+    def test_a_link_that_cannot_open_leaves_the_send(self) -> None:
+        with unittest.mock.patch.object(claude, "open_link", side_effect=OSError(1, "no app")):
+            answer = self.start()
+        self.assertIn("could not be opened (no app)", answer["problem"])
+        self.assertIn("brief.md", answer["paste"])
+        self.assertEqual(self.state(), "opened")
+        self.assertEqual(self.window.claude_open("t", answer["start"]), {})
+        self.assertEqual(len(self.opened), 1)
+
+    def test_open_again(self) -> None:
+        ref = self.start()["start"]
+        self.assertEqual(self.window.claude_open("t", ref), {})
+        self.assertEqual(self.opened[0], self.opened[1])
+        for change, why in (({"used": 1.0}, "has been used"), ({"at": time.time() - store.START_SECONDS - 5}, "week"),
+                            ({"at": time.time() + 3600}, "week"), ({"folder": str(self.folder / "gone")}, "has gone"),
+                            ({"folder": "\\\\server\\x"}, "this computer")):
+            before = self.entry(ref).read_bytes()
+            self.change(ref, **change)
+            self.assertIn(why, self.window.claude_open("t", ref)["error"])
+            self.entry(ref).write_bytes(before)
+        for bad in ("ASC-0000000000000000", "../x", None):
+            self.assertIn("error", self.window.claude_open("t", bad))
+        self.assertEqual(len(self.opened), 2)
+
+    def test_only_from_the_window(self) -> None:
+        body = {**send_body(self.image), "folder": str(self.project), "name": "x"}
+        for call in (lambda: self.window.claude_start("no", self.sketch_id, body),
+                     lambda: self.window.claude_open("no", "ASC-1"), lambda: self.window.claude_browse("no")):
+            self.assertIn("own page", call()["error"])
+        with unittest.mock.patch.object(claude, "link_program", lambda: False):
+            self.assertIn("claude: links", self.start()["error"])
+            self.assertFalse(self.window.claude_poll("t", None)["start"]["offered"])
+        made = server.SketchServer(("127.0.0.1", 0), self.sketches)
+        threading.Thread(target=made.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(made.server_close)
+        self.addCleanup(made.shutdown)
+        port = made.server_address[1]
+        path = f"/api/sketches/{self.sketch_id}"
+        for route in (path + "/start", "/api/start", "/api/open"):
+            self.assertEqual(control.request(port, "POST", route, body)[0], 404)
+        self.assertEqual(self.sketches.sends(self.sketch_id), [])
+        # A "start" in the body of a send does nothing.
+        status, answer = control.request(port, "POST", path + "/send",
+                                         {**send_body(self.image), "start": {"folder": str(self.project), "name": "x"}})
+        self.assertEqual((status, answer["start"], self.opened), (200, None, []))
+        self.assertFalse((self.sketches.root / "start").exists())
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            companion.parse(["start"])
+
+    def test_the_folders_offered(self) -> None:
+        folders = [self.folder / f"{n}" / "same" for n in range(12)]
+        for each in folders:
+            each.mkdir(parents=True)
+            self.sketches.add_project(str(each))
+        self.assertEqual(self.sketches.projects(), [str(each) for each in reversed(folders)][:10])
+        self.sketches.add_project(str(folders[5]).upper())
+        self.assertEqual((len(self.sketches.projects()), self.sketches.projects()[0]), (10, str(folders[5]).upper()))
+        (claude.config_dir() / "sessions").mkdir(parents=True)
+        for pid, cwd, more in ((os.getpid(), str(self.project), {}), (os.getppid(), str(folders[11]), {}),
+                               (99999999, str(self.folder), {})):
+            (claude.config_dir() / "sessions" / f"{pid}.json").write_text(
+                json.dumps({"sessionId": f"s-{pid}", "cwd": cwd, **more}))
+        gone = str(self.folder / "gone away")
+        found = self.window.claude_poll("t", None, gone)["start"]["projects"]
+        paths = [each["path"] for each in found]
+        self.assertEqual(sorted(paths[:2]), sorted([str(self.project), str(folders[11])]))  # the open sessions
+        self.assertEqual(len(paths), len({os.path.normcase(each) for each in paths}))
+        self.assertEqual(found[-1], {"path": gone, "name": "gone away", "gone": True})
+        self.assertNotIn(str(self.folder), paths)
+        for network in ("\\\\server\\share", "relative"):
+            self.assertNotIn(network, [each["path"] for each in claude.projects(self.sketches, network)])
+
+    def test_browse(self) -> None:
+        for chosen, expected in (((str(self.project),), {"folder": str(self.project)}), (None, {})):
+            self.window.window.create_file_dialog = unittest.mock.Mock(return_value=chosen)
+            with unittest.mock.patch.dict(sys.modules, webview=unittest.mock.Mock()):
+                self.assertEqual(self.window.claude_browse("t"), expected)
+        self.window.window.create_file_dialog = unittest.mock.Mock(return_value=("\\\\server\\x",))
+        with unittest.mock.patch.dict(sys.modules, webview=unittest.mock.Mock()):
+            self.assertIn("error", self.window.claude_browse("t"))
+
+    def test_old_starts_and_disconnect(self) -> None:
+        first = self.start()["start"]
+        then = time.time() - store.START_SECONDS - 5
+        os.utime(self.entry(first), (then, then))
+        second = self.start()["start"]
+        self.assertEqual((self.entry(first).exists(), self.entry(second).exists()), (False, True))
+        os.utime(self.entry(second), (then, then))
+        self.sketches.tidy()
+        self.assertFalse(self.entry(second).exists())
+        self.start()
+        claude.disconnect(self.sketches)
+        self.assertFalse((self.sketches.root / "start").exists())
+        self.start()
+        for name in ("start", "projects.json"):
+            self.assertTrue(name in store.OWN_FOLDERS or store.OWN_FILES.fullmatch(name), name)
+
+    def test_the_one_place_that_opens(self) -> None:
+        real = self.real_open_link
+        with self.assertRaises(LinkOpened):  # what keeps the tests from the person's app
+            real("claude://code/new?folder=x&q=y")
+        with unittest.mock.patch.object(os, "startfile") as started:
+            for bad in ("https://example.com", "claude://other", "C:\\x.exe"):
+                with self.assertRaises(ValueError):
+                    real(bad)
+            real("claude://code/new?folder=x&q=y")
+        started.assert_called_once_with("claude://code/new?folder=x&q=y")
+
+    real_open_link = staticmethod(claude.open_link)
+
+    def test_asking_windows_about_the_links(self) -> None:
+        self.assertIs(type(self.real_link_program()), bool)
+
+    real_link_program = staticmethod(claude.link_program)
+
+
+class PromptTest(StartBase):
+    """The prompt hook as Claude Code runs it."""
+
+    SECRET = "my-private-words-9931"
+
+    def run_hook(self, prompt: object, raw: bytes | None = None, environment: dict | None = None,
+                 flags: tuple = (), **more) -> subprocess.CompletedProcess:
+        given = {"session_id": "abc-1", "hook_event_name": "UserPromptSubmit", "prompt": prompt,
+                 "cwd": str(self.folder), **more}
+        return subprocess.run([sys.executable, *flags, str(store.SOURCE / "companion.py"), "--version", "claude-hook"],
+                              input=json.dumps(given).encode() if raw is None else raw, capture_output=True,
+                              timeout=60, env={**os.environ, **(environment or {})})
+
+    def silent(self, done: subprocess.CompletedProcess) -> None:
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
+
+    def kept_nothing(self) -> None:
+        for path in self.sketches.root.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(self.SECRET.encode(), path.read_bytes(), path.name)
+
+    def test_the_first_prompt_names_the_session_once(self) -> None:
+        ref = self.start("B\u00e4rs & co")["start"]
+        done = self.run_hook(f"{self.SECRET}\nReference {ref}")
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual(json.loads(done.stdout), {"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit", "sessionTitle": "B\u00e4rs & co"}})
+        _, folder, _ = self.sketches.sends(self.sketch_id)[-1]
+        self.assertEqual((self.state(), (folder / "read").exists()), ("started", True))
+        self.silent(self.run_hook(f"{self.SECRET} again {ref}"))
+        self.silent(self.run_hook(f"quoted: {ref}", session_id="other"))
+        self.assertIn("has been used", self.window.claude_open("t", ref)["error"])
+        self.kept_nothing()
+
+    def test_no_name_or_a_name_already_given(self) -> None:
+        for name, more, number in (("", {}, 1), ("mine", {"session_title": "theirs"}, 2)):
+            ref = self.start(name)["start"]
+            self.silent(self.run_hook(f"Reference {ref}", **more))
+            self.assertEqual(self.state(number), "started")
+
+    def test_what_it_does_nothing_for(self) -> None:
+        ref = self.start()["start"]
+        for prompt in (self.SECRET, f"Reference ASC-{'0' * 16} {self.SECRET}", f"x{ref}", ref + "0", ref.lower(),
+                       None, 5, [ref]):
+            self.silent(self.run_hook(prompt))
+        for entrypoint in ("sdk-cli", ""):
+            self.silent(self.run_hook(ref, environment={"CLAUDE_CODE_ENTRYPOINT": entrypoint}))
+        before = self.entry(ref).read_bytes()
+        for change in ({"at": time.time() - store.START_SECONDS - 5}, {"ref": "ASC-" + "1" * 16}, {"sketch": "../x"}):
+            self.change(ref, **change)
+            self.silent(self.run_hook(ref))
+            self.entry(ref).write_bytes(before)
+        self.assertEqual(self.state(), "opened")
+        self.kept_nothing()
+
+    def test_any_failure_is_silent_and_keeps_nothing(self) -> None:
+        ref = self.start()["start"]
+        for raw in (self.SECRET.encode(), b'{"hook_event_name": "UserPromptSubmit", "prompt": "' + self.SECRET.encode(),
+                    b"\xff" + self.SECRET.encode(), b'["' + self.SECRET.encode() + b'"]'):
+            self.silent(self.run_hook(None, raw=raw))
+        self.entry(ref).write_text("not json")
+        self.silent(self.run_hook(f"{self.SECRET} {ref}"))
+        other = self.start()["start"]
+        os.chmod(self.entry(other), stat.S_IREAD)  # so that it cannot be marked used
+        self.addCleanup(os.chmod, self.entry(other), stat.S_IWRITE)
+        self.silent(self.run_hook(f"{self.SECRET} {other}"))
+        self.kept_nothing()
+
+    def test_it_waits_a_second_for_the_lock_at_most(self) -> None:
+        ref = self.start()["start"]
+        with self.sketches._only_one("line.lock"):
+            started = time.monotonic()
+            self.silent(self.run_hook(ref))
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(self.state(), "opened")
+        self.assertIn(b"sessionTitle", self.run_hook(ref).stdout)
+
+    def test_without_a_reference_nothing_else_is_loaded(self) -> None:
+        done = self.run_hook(self.SECRET, flags=("-X", "importtime"))
+        loaded = {line.rsplit("|", 1)[1].strip() for line in done.stderr.decode().splitlines() if "|" in line}
+        self.assertIn("prompted", loaded)
+        self.assertEqual(loaded & {"claude", "store", "argparse", "control", "zipfile", "ctypes"}, set())
+        self.assertEqual((done.returncode, done.stdout), (0, b""))
+
+
+def published(test: unittest.TestCase, commit: str, *names: str) -> Path:
+    """The files of a published version, from git."""
+    folder = test.folder / commit
+    folder.mkdir(exist_ok=True)
+    for name in names:
+        found = subprocess.run(["git", "-C", str(store.SOURCE), "show", f"{commit}:{name}"], capture_output=True)
+        if found.returncode:
+            test.skipTest(f"Commit {commit} is not here")
+        (folder / name).write_bytes(found.stdout)
+    return folder
+
+
+class ConnectedBy21Test(SessionBase):
+    """A settings file as 2.1.0 writes it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        offer_connect(self)
+        folder = published(self, "cf68a78", "claude.py")
+        self.old = types.ModuleType("claude_2_1")
+        self.old.__file__ = str(folder / "claude.py")
+        exec(compile((folder / "claude.py").read_bytes(), self.old.__file__, "exec"), self.old.__dict__)
+        self.old.offered = lambda: True
+        self.file = claude.config_dir() / "settings.json"
+        self.file.write_text(json.dumps(OTHER_HOOKS, indent=2), encoding="utf-8")
+        self.assertTrue(self.old.change_settings(True))
+        self.written = self.file.read_bytes()
+
+    def test_it_is_offered_an_update_and_goes_on_delivering(self) -> None:
+        self.sessions_file(os.getpid(), "not-joined", cwd=str(self.folder))
+        self.assertEqual((claude.connection(), claude.joins()), ("old", True))
+        state = claude.settings_state()
+        self.assertEqual((state["connected"], state["old"]), (False, True))
+        self.assertIn("UserPromptSubmit", state["addition"])
+        self.assertEqual([each["id"] for each in claude.open_sessions(self.sketches)], ["not-joined"])
+        self.assertEqual(self.file.read_bytes(), self.written)  # only the click changes it
+        window = CaptureTest.bridge(self, "http://localhost:1/")
+        shown = window.claude_state("t")
+        self.assertTrue(window.claude_connect("t", shown["stamp"])["connected"])
+        made, before = json.loads(self.file.read_text(encoding="utf-8")), json.loads(self.written)
+        self.assertEqual({event: groups for event, groups in made["hooks"].items() if event != "UserPromptSubmit"},
+                         before["hooks"])
+        self.assertEqual((claude.connection(), claude.settings_state()["old"]), ("current", False))
+        self.assertTrue(self.old.connected())  # 2.1.0 put back still counts itself connected
+        # Its disconnect does not know the prompt hook, which stays.
+        self.old.change_settings(False)
+        left = json.loads(self.file.read_text(encoding="utf-8"))["hooks"]
+        self.assertEqual(len(left["UserPromptSubmit"]), 1)
+        self.assertNotIn("SessionStart", left)
+        self.assertEqual(claude.connection(), "old")
+        claude.change_settings(False)
+        self.assertEqual(json.loads(self.file.read_text(encoding="utf-8")), OTHER_HOOKS)
+        self.assertIsNone(claude.connection())
+
+    def test_disconnect_from_an_old_connection(self) -> None:
+        claude.disconnect(self.sketches)
+        self.assertEqual(json.loads(self.file.read_text(encoding="utf-8")), OTHER_HOOKS)
+
+
 class DowngradeTest(Base):
     """2.0.0 put back over a connected program must not answer a hook with exit 2."""
 
@@ -2821,9 +3333,23 @@ class DowngradeTest(Base):
         done = self.run_cli(store.SOURCE, "--version", "claude-hook")
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
 
+    def test_the_prompt_hook(self) -> None:
+        """Text that a UserPromptSubmit hook prints is added to Claude's context, and exit 2 would
+        block the prompt."""
+        new = published(self, "cf68a78", "companion.py", "control.py", "store.py", "claude.py", "VERSION")
+        old = self.old_program()
+        with unittest.mock.patch.object(store, "FROZEN", True):
+            args = claude._entry("UserPromptSubmit")["args"]
+        given = json.dumps({"session_id": "abc", "hook_event_name": "UserPromptSubmit",
+                            "prompt": f"Reference ASC-{'a' * 16}", "cwd": str(self.folder)}).encode()
+        for folder, printed in ((new, b""), (old, b"2.0.0")):  # 2.0.0 cannot be helped: see design.md
+            done = subprocess.run([sys.executable, str(folder / "companion.py"), *args], input=given,
+                                  capture_output=True, timeout=60)
+            self.assertEqual((done.returncode, done.stdout.strip(), done.stderr), (0, printed, b""), folder.name)
+
     def test_no_arguments_is_not_exit_2(self) -> None:
         done = self.run_cli(store.SOURCE)
-        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        self.assertEqual((done.returncode, done.stdout), (0, b""))
 
 
 if __name__ == "__main__":

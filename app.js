@@ -229,9 +229,10 @@ function isDark(hex) {
 }
 
 // Where a pin's arrow ends. Null when there is none to see: a plain pin, or a tip inside or
-// right at the number's circle.
+// right at the number's circle. A pin with a box or a circle keeps the shape's center here, at
+// any distance, so that 2.1, which knows no shapes, draws an arrow to it.
 function tipOf(o) {
-  if (o.x2 === undefined || Math.hypot(o.x2 - o.x, o.y2 - o.y) <= o.size * 0.75) return null;
+  if (o.x2 === undefined || (!o.shape && Math.hypot(o.x2 - o.x, o.y2 - o.y) <= o.size * 0.75)) return null;
   return { x: o.x2, y: o.y2 };
 }
 
@@ -244,6 +245,110 @@ function settlePin(o) {
 
 const pinEdge = (o) => Math.max(1.5, o.size / 14); // the outline of the number and of its arrow
 const pinContrast = (o) => (isDark(o.color) ? '#fff' : '#000');
+
+// The box or circle a pin ends in: `shape`, `w` and `h` around its tip.
+const shapeRect = (o) => ({ x: o.x2 - o.w / 2, y: o.y2 - o.h / 2, w: o.w, h: o.h });
+const shapeLine = (o) => Math.max(2, o.size * 0.14);
+
+// The point of the shape's outline nearest to the number, or null when the number's center is
+// inside the shape.
+function shapeNear(o) {
+  const dx = o.x - o.x2;
+  const dy = o.y - o.y2;
+  const a = Math.max(o.w / 2, 0.5);
+  const b = Math.max(o.h / 2, 0.5);
+  if (o.shape === 'box') {
+    if (Math.abs(dx) <= a && Math.abs(dy) <= b) return null;
+    return { x: o.x2 + clamp(dx, -a, a), y: o.y2 + clamp(dy, -b, b) };
+  }
+  if ((dx / a) ** 2 + (dy / b) ** 2 <= 1) return null;
+  let tx = Math.SQRT1_2;
+  let ty = Math.SQRT1_2;
+  for (let i = 0; i < 6; i += 1) {
+    const ex = ((a * a - b * b) * tx ** 3) / a;
+    const ey = ((b * b - a * a) * ty ** 3) / b;
+    const r = Math.hypot(a * tx - ex, b * ty - ey);
+    const q = Math.hypot(Math.abs(dx) - ex, Math.abs(dy) - ey) || 1;
+    tx = clamp((((Math.abs(dx) - ex) * r) / q + ex) / a, 0, 1);
+    ty = clamp((((Math.abs(dy) - ey) * r) / q + ey) / b, 0, 1);
+    const t = Math.hypot(tx, ty) || 1;
+    tx /= t;
+    ty /= t;
+  }
+  return { x: o.x2 + (Math.sign(dx) || 1) * a * tx, y: o.y2 + (Math.sign(dy) || 1) * b * ty };
+}
+
+function shapePath(ctx, o) {
+  const r = shapeRect(o);
+  ctx.beginPath();
+  if (o.shape === 'box') ctx.rect(r.x, r.y, r.w, r.h);
+  else ctx.ellipse(o.x2, o.y2, r.w / 2, r.h / 2, 0, 0, Math.PI * 2);
+}
+
+// Dots from the number to the shape's outline, and the outline, each with the thin edge that
+// keeps it visible on any picture.
+// With `trail`, the dots alone, to the pointer: a shape that has no corner or center yet.
+function drawPinShape(ctx, o) {
+  const near = shapeNear(o);
+  if (near) {
+    const angle = Math.atan2(near.y - o.y, near.x - o.x);
+    const length = Math.hypot(near.x - o.x, near.y - o.y);
+    const dot = o.size * 0.07;
+    ctx.lineWidth = pinEdge(o);
+    ctx.strokeStyle = pinContrast(o);
+    for (let d = o.size / 2 + dot + pinEdge(o) / 2; d <= length - shapeLine(o) / 2 - dot - pinEdge(o); d += o.size * 0.32) {
+      ctx.beginPath();
+      ctx.arc(o.x + Math.cos(angle) * d, o.y + Math.sin(angle) * d, dot, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fill();
+    }
+  }
+  if (o.trail) return;
+  ctx.lineJoin = 'round';
+  shapePath(ctx, o);
+  ctx.lineWidth = shapeLine(o) + pinEdge(o);
+  ctx.strokeStyle = pinContrast(o);
+  ctx.stroke();
+  ctx.lineWidth = shapeLine(o);
+  ctx.strokeStyle = o.color;
+  ctx.stroke();
+}
+
+// The pin with its shape: a box from its first corner to the point, in any direction, or a circle
+// around its center with the point on its edge. A point on the spot itself gives the usual size.
+function shaped(pin, kind, anchor, point) {
+  const tiny = Math.hypot(point.x - anchor.x, point.y - anchor.y) * ui.zoom < px(8);
+  let made;
+  if (kind === 'box') {
+    const to = tiny ? { x: anchor.x + pin.size * 4, y: anchor.y + pin.size * 3 } : point;
+    made = { x2: (anchor.x + to.x) / 2, y2: (anchor.y + to.y) / 2, w: Math.max(4, Math.abs(to.x - anchor.x)), h: Math.max(4, Math.abs(to.y - anchor.y)) };
+  } else {
+    const across = tiny ? pin.size * 3 : Math.max(4, 2 * Math.hypot(point.x - anchor.x, point.y - anchor.y));
+    made = { x2: anchor.x, y2: anchor.y, w: across, h: across };
+  }
+  return { ...pin, shape: kind, x2: round(made.x2), y2: round(made.y2), w: round(made.w), h: round(made.h) };
+}
+
+// A box or a circle takes three clicks: the number, the shape's first corner or center, and its
+// size. The number is on the page from the first click; the shape only from the third, and until
+// then it is a preview that nothing saves or sends.
+let shapeWait = null; // {pageId, layerId, object, kind, at, anchor}
+
+// What the preview shows with the pointer at `point`.
+function shapePreview(wait, point) {
+  if (!point) return wait.object;
+  if (wait.anchor) return shaped(wait.object, wait.kind, wait.anchor, point);
+  return { ...wait.object, shape: wait.kind, x2: point.x, y2: point.y, w: 0, h: 0, trail: true };
+}
+
+function shaping() {
+  const wait = shapeWait;
+  const p = wait && page();
+  const l = p && p.id === wait.pageId && p.layers.find((x) => x.id === wait.layerId);
+  const still = l && ui.tool === 'pin' && l.visible && !l.locked && l.objects.includes(wait.object)
+    && undoStack[undoStack.length - 1] === wait.at;
+  return still ? { ...wait, layer: l } : null;
+}
 
 // Round dots from the number's circle to an arrowhead whose outline ends exactly on the tip.
 function drawPinArrow(ctx, o, tip) {
@@ -328,7 +433,10 @@ function drawObject(ctx, o) {
     });
   } else if (o.type === 'pin') {
     const tip = tipOf(o);
-    if (tip) drawPinArrow(ctx, o, tip); // first, so the number stays on top
+    // First, so the number stays on top.
+    if (o.shape) drawPinShape(ctx, o);
+    else if (tip) drawPinArrow(ctx, o, tip);
+    ctx.fillStyle = o.color || '#000';
     ctx.beginPath();
     ctx.arc(o.x, o.y, o.size / 2, 0, Math.PI * 2);
     ctx.fill();
@@ -438,7 +546,7 @@ function pinShows(p, later, o) {
   const ctx = makeCanvas(side, side).getContext('2d');
   ctx.translate(-x, -y);
   const painted = () => ctx.getImageData(0, 0, side, side).data.reduce((n, v, i) => n + (i % 4 === 3 && v > 127 ? 1 : 0), 0);
-  drawObject(ctx, { ...o, x2: undefined });
+  drawObject(ctx, { ...o, x2: undefined, shape: undefined });
   const whole = painted();
   for (const eraser of later) if (eraser.type === 'erase') drawObject(ctx, eraser);
   ctx.globalCompositeOperation = 'destination-in';
@@ -454,7 +562,10 @@ function pinsOf(p) {
     l.objects.forEach((o, i) => {
       if (o.type !== 'pin' || !pinShows(p, l.objects.slice(i + 1), o)) return;
       const tip = tipOf(o);
-      pins.push({ number: o.number, x: Math.round(o.x), y: Math.round(o.y), ...(tip && { x2: Math.round(tip.x), y2: Math.round(tip.y) }), ...(o.text && { text: o.text }) });
+      const r = o.shape && shapeRect(o);
+      const end = r ? { shape: o.shape, around: [r.x, r.y, r.x + r.w, r.y + r.h].map(Math.round) }
+        : tip && { x2: Math.round(tip.x), y2: Math.round(tip.y) };
+      pins.push({ number: o.number, x: Math.round(o.x), y: Math.round(o.y), ...end, ...(o.text && { text: o.text }) });
     });
   }
   return pins.sort((a, b) => a.number - b.number);
@@ -532,8 +643,10 @@ function render() {
   vctx.beginPath();
   vctx.rect(0, 0, p.width, p.height);
   vctx.clip();
-  const live = drag && drag.live ? drag.live : null;
-  drawPage(vctx, p, live, textEdit ? textEdit.id : null);
+  const wait = shaping();
+  const live = drag && drag.live ? drag.live
+    : wait ? { layerId: wait.layerId, objects: [shapePreview(wait, ui.at && toPage(ui.at))] } : null;
+  drawPage(vctx, p, live, textEdit ? textEdit.id : wait && wait.object.id);
   vctx.restore();
 
   const line = px(1) / ui.zoom; // one interface pixel, in page pixels
@@ -544,6 +657,12 @@ function render() {
     vctx.strokeStyle = '#6ea8fe';
     const pointing = found.object.type === 'pin' && tipOf(found.object);
     if (!pointing && !['arrow', 'line'].includes(found.object.type)) vctx.strokeRect(b.x, b.y, b.w, b.h);
+    if (found.object.shape) {
+      const r = shapeRect(found.object);
+      vctx.setLineDash([5 * line, 5 * line]);
+      vctx.strokeRect(r.x, r.y, r.w, r.h);
+      vctx.setLineDash([]);
+    }
     vctx.fillStyle = '#fff';
     for (const h of handles(found.object)) {
       vctx.fillRect(h.x - 4 * line, h.y - 4 * line, 8 * line, 8 * line);
@@ -609,6 +728,14 @@ function refreshStatus() {
   $('status-pointer').textContent = p && ui.pointer ? `${Math.floor(ui.pointer.x)}, ${Math.floor(ui.pointer.y)}` : '';
   $('status-selection').textContent = box ? `Selection ${Math.round(box.w)} x ${Math.round(box.h)}` : '';
   $('status-page').textContent = p ? `Page ${p.width} x ${p.height}` : '';
+  const hint = p && ui.tool === 'pin' ? 'Shift-click: a box. Ctrl-click: a circle.' : '';
+  if ($('status-hint').textContent !== hint) $('status-hint').textContent = $('status-hint').title = hint;
+  const waiting = shaping();
+  const next = !waiting ? '' : waiting.anchor ? 'Move to size it, then click'
+    : waiting.kind === 'box' ? "Click the box's first corner" : "Click the circle's center";
+  const ask = next && `${next}. Esc leaves a plain number.`;
+  $('shape-hint').hidden = !ask;
+  if ($('shape-hint').textContent !== ask) $('shape-hint').textContent = ask;
   // The slider is logarithmic.
   $('zoom').value = Math.round(100 * Math.log(ui.zoom / ZOOM_MIN) / Math.log(ZOOM_MAX / ZOOM_MIN));
   $('zoom-value').textContent = `${Math.round(ui.zoom * 100)}%`;
@@ -668,6 +795,7 @@ function changed() {
 function step(from, to) {
   finishText();
   if (drag || !from.length) return;
+  shapeWait = null;
   const back = snapshot();
   const state = from.pop();
   // Stepping back again shows the page that changes, unless this step adds or removes a page.
@@ -736,10 +864,11 @@ function bounds(o) {
     const box = pinBox(o);
     const tip = tipOf(o);
     if (!tip) return box;
-    const pad = o.size / 4;
-    const x = Math.min(box.x, tip.x - pad);
-    const y = Math.min(box.y, tip.y - pad);
-    return { x, y, w: Math.max(box.x + box.w, tip.x + pad) - x, h: Math.max(box.y + box.h, tip.y + pad) - y };
+    const pad = o.shape ? (shapeLine(o) + pinEdge(o)) / 2 : o.size / 4;
+    const far = o.shape ? shapeRect(o) : { x: tip.x, y: tip.y, w: 0, h: 0 };
+    const x = Math.min(box.x, far.x - pad);
+    const y = Math.min(box.y, far.y - pad);
+    return { x, y, w: Math.max(box.x + box.w, far.x + far.w + pad) - x, h: Math.max(box.y + box.h, far.y + far.h + pad) - y };
   }
   if (o.type === 'image') return { x: o.x, y: o.y, w: o.width, h: o.height };
   return { x: Math.min(o.x1, o.x2), y: Math.min(o.y1, o.y2), w: Math.abs(o.x2 - o.x1), h: Math.abs(o.y2 - o.y1) };
@@ -770,7 +899,12 @@ function hits(o, p) {
   }
   if (o.type === 'pin') {
     const tip = tipOf(o);
-    return inside(pinBox(o), p) || Boolean(tip && segmentDistance(p, o.x, o.y, tip.x, tip.y) <= px(6) / ui.zoom + o.size / 4);
+    if (inside(pinBox(o), p)) return true;
+    if (!o.shape) return Boolean(tip && segmentDistance(p, o.x, o.y, tip.x, tip.y) <= px(6) / ui.zoom + o.size / 4);
+    // The dotted line and the shape's outline, not the empty middle of the shape.
+    const near = shapeNear(o);
+    return Boolean(near && segmentDistance(p, o.x, o.y, near.x, near.y) <= px(6) / ui.zoom + o.size / 4)
+      || hits({ type: o.shape, size: shapeLine(o), x1: o.x2 - o.w / 2, y1: o.y2 - o.h / 2, x2: o.x2 + o.w / 2, y2: o.y2 + o.h / 2 }, p);
   }
   if (o.type === 'arrow') return segmentDistance(p, o.x1, o.y1, o.x2, o.y2) <= reach + o.size;
   if (o.type === 'line') return segmentDistance(p, o.x1, o.y1, o.x2, o.y2) <= reach;
@@ -843,14 +977,26 @@ function handles(o) {
     const tip = tipOf(o);
     if (!tip) return [{ name: 'tip', x: o.x + away, y: o.y + away }]; // pulled out into an arrow
     const angle = Math.atan2(tip.y - o.y, tip.x - o.x);
-    return [{ name: 'tip', ...tip }, { name: 'number', x: o.x - Math.cos(angle) * away, y: o.y - Math.sin(angle) * away }];
+    const ends = [{ name: 'tip', ...tip }, { name: 'number', x: o.x - Math.cos(angle) * away, y: o.y - Math.sin(angle) * away }];
+    // A shape moves by the handle in its middle and is resized by its corners.
+    return o.shape ? [...ends, ...corners(shapeRect(o))] : ends;
   }
   if (!['box', 'ellipse', 'text', 'image'].includes(o.type)) return [];
-  const b = bounds(o);
+  return corners(bounds(o));
+}
+
+function corners(b) {
   return [
     { name: 'nw', x: b.x, y: b.y }, { name: 'ne', x: b.x + b.w, y: b.y },
     { name: 'sw', x: b.x, y: b.y + b.h }, { name: 'se', x: b.x + b.w, y: b.y + b.h },
   ];
+}
+
+// The handle under the point: the nearest, as those of a small shape lie close together.
+function handleAt(o, point) {
+  const away = (h) => Math.hypot(h.x - point.x, h.y - point.y);
+  const near = handles(o).reduce((a, h) => (!a || away(h) < away(a) ? h : a), null);
+  return near && away(near) <= px(9) / ui.zoom ? near : null;
 }
 
 function snapped(from, to, type) {
@@ -866,6 +1012,15 @@ function snapped(from, to, type) {
 }
 
 function resized(o, handle, point, shift) {
+  if (o.type === 'pin' && o.shape && handle.length === 2) { // a corner of its shape
+    const r = shapeRect(o);
+    const anchor = { x: handle.includes('w') ? r.x + r.w : r.x, y: handle.includes('n') ? r.y + r.h : r.y };
+    const to = shift ? snapped(anchor, point, o.shape) : point;
+    return {
+      ...o, x2: round((anchor.x + to.x) / 2), y2: round((anchor.y + to.y) / 2),
+      w: round(Math.max(4, Math.abs(to.x - anchor.x))), h: round(Math.max(4, Math.abs(to.y - anchor.y))),
+    };
+  }
   if (o.type === 'pin') {
     const other = handle === 'number' ? { x: o.x2, y: o.y2 } : o;
     const to = shift ? snapped(other, point, 'arrow') : point;
@@ -1120,7 +1275,8 @@ function transformPage(p, kind) {
     const [x, y] = turn(o.x, o.y);
     if (o.x2 === undefined) return { ...o, x, y };
     const [x2, y2] = turn(o.x2, o.y2);
-    return { ...o, x, y, x2, y2 };
+    const sides = o.shape && kind === 'rotate' ? { w: o.h, h: o.w } : {};
+    return { ...o, x, y, x2, y2, ...sides };
   };
   const results = p.layers.map((l) => {
     if (!l.image && !l.objects.length) return null;
@@ -1260,6 +1416,7 @@ view.addEventListener('pointerdown', (event) => {
   closePicker();
   const wasEditing = Boolean(textEdit);
   event.preventDefault();
+  const focused = document.activeElement;
   if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
   finishText();
   const p = page();
@@ -1268,6 +1425,7 @@ view.addEventListener('pointerdown', (event) => {
   const color = right ? ui.color2 : ui.color;
   const point = toPage(event);
   const id = event.pointerId;
+  ui.at = { clientX: event.clientX, clientY: event.clientY };
 
   if (event.button === 1 || ui.space || ui.tool === 'pan') {
     drag = { id, kind: 'pan', x: event.clientX, y: event.clientY };
@@ -1293,7 +1451,7 @@ view.addEventListener('pointerdown', (event) => {
     }
   } else if (ui.tool === 'select') {
     const found = selected();
-    const handle = found && handles(found.object).find((h) => Math.hypot(h.x - point.x, h.y - point.y) <= px(9) / ui.zoom);
+    const handle = found && handleAt(found.object, point);
     const target = handle ? found : (found && found.object.type !== 'erase' && inside(bounds(found.object), point) && !objectAt(point)) ? found : objectAt(point);
     if (!target) {
       ui.selection = null;
@@ -1302,12 +1460,7 @@ view.addEventListener('pointerdown', (event) => {
     }
     ui.selection = { layerId: target.layer.id, id: target.object.id };
     ui.layerId = target.layer.id;
-    drag = { id, kind: handle ? 'resize' : 'move', handle: handle && handle.name, from: point, layer: target.layer, object: target.object, before: snapshot(), changed: false };
-    if (handle && target.object.type === 'pin') {
-      // The end being dragged keeps its distance from the pointer; a new tip starts under it.
-      const end = handle.name === 'number' ? target.object : tipOf(target.object) || point;
-      drag.offset = { x: end.x - point.x, y: end.y - point.y };
-    }
+    drag = grab(id, target, handle, point);
     refresh();
   } else if (ui.tool === 'text') {
     const existing = objectAt(point, 'text');
@@ -1321,6 +1474,19 @@ view.addEventListener('pointerdown', (event) => {
     const size = madeSize('text');
     if (l) startText(l, { id: newId('o'), type: 'text', color, size, x: round(point.x), y: round(point.y - size * LINE / 2), text: '' }, true);
     return;
+  } else if (ui.tool === 'pin' && shaping()) {
+    // The second click sets the corner or the center; the third sets the size, as it is let go.
+    const wait = shaping();
+    if (!wait.anchor) shapeWait = { ...shapeWait, anchor: point };
+    drag = { id, kind: 'shape', from: point, finish: Boolean(wait.anchor) };
+  } else if (ui.tool === 'pin' && endHandle(point)) {
+    // The handles of the number just made work with the number tool, and place nothing.
+    const { found, handle } = endHandle(point);
+    ui.layerId = found.layer.id;
+    const row = numberRows.get(found.object.id);
+    drag = grab(id, found, handle, point);
+    if (row && row.input === focused) drag.refocus = found.object.id;
+    refresh();
   } else {
     const l = drawableLayer();
     if (!l) return;
@@ -1336,7 +1502,18 @@ view.addEventListener('pointerdown', (event) => {
     } else {
       object = { ...base, x1: round(point.x), y1: round(point.y), x2: round(point.x), y2: round(point.y) };
     }
-    drag = { id, kind: 'draw', from: point, smooth: point, last: null, live: { layerId: l.id, objects: [object] } };
+    // For a number, the key held as the button goes down says how it ends: a box, a circle or an arrow.
+    const shape = ui.tool !== 'pin' ? null : event.shiftKey ? 'box' : event.ctrlKey ? 'ellipse' : null;
+    if (shape) {
+      change(() => l.objects.push(object));
+      remember(color);
+      ui.selection = null;
+      shapeWait = { pageId: p.id, layerId: l.id, object, kind: shape, at: undoStack[undoStack.length - 1], anchor: null };
+      drag = { id, kind: 'shape', from: point, finish: false };
+      refresh();
+    } else {
+      drag = { id, kind: 'draw', from: point, smooth: point, last: null, live: { layerId: l.id, objects: [object] } };
+    }
   }
   view.setPointerCapture(id);
   requestRender();
@@ -1345,8 +1522,9 @@ view.addEventListener('pointerdown', (event) => {
 view.addEventListener('pointermove', (event) => {
   ui.hover = toPage(event);
   ui.pointer = ui.hover;
+  ui.at = { clientX: event.clientX, clientY: event.clientY };
   if (!drag || drag.id !== event.pointerId) {
-    if (['pen', 'highlight', 'erase'].includes(ui.tool)) requestRender();
+    if (shapeWait || ['pen', 'highlight', 'erase'].includes(ui.tool)) requestRender();
     else refreshStatus();
     return;
   }
@@ -1380,7 +1558,7 @@ view.addEventListener('pointermove', (event) => {
     drag.changed = true;
     const to = drag.offset ? { x: point.x + drag.offset.x, y: point.y + drag.offset.y } : point;
     replaceObject(drag.layer, drag.kind === 'move' ? moved(drag.object, dx, dy) : resized(drag.object, drag.handle, to, event.shiftKey));
-  } else {
+  } else if (drag.kind !== 'shape') { // a shape's preview follows the pointer in render()
     const object = drag.live.objects[0];
     if (object.points) {
       const events = event.getCoalescedEvents ? event.getCoalescedEvents() : [];
@@ -1433,12 +1611,30 @@ function endDrag(event) {
     const tiny = 'x1' in object && Math.hypot(object.x2 - object.x1, object.y2 - object.y1) < 3;
     if (done.last) object.points.push(done.last); // Smoothing lags; end where the pointer was lifted.
     if (l && !tiny) {
-      change(() => l.objects.push(settlePin(object)));
+      const made = settlePin(object);
+      change(() => l.objects.push(made));
       if (object.color) remember(object.color);
       if (object.type === 'pin' && event && event.type === 'pointerup') {
         placed = object.id;
         ui.selection = { layerId: l.id, id: object.id };
         refresh();
+      }
+    }
+  } else if (done.kind === 'shape') {
+    const wait = event && event.type === 'pointerup' && shaping();
+    const at = wait && toPage(event);
+    // A press that was dragged counts as two clicks: where it started, and where it was let go.
+    if (wait && (done.finish || Math.hypot(at.x - done.from.x, at.y - done.from.y) * ui.zoom >= px(8))) {
+      if (!wait.anchor) shapeWait = { ...shapeWait, anchor: at };
+      else {
+        // No step of its own: the three clicks are undone together.
+        shapeWait = null;
+        const object = shaped(wait.object, wait.kind, wait.anchor, at);
+        replaceObject(wait.layer, object);
+        redoStack.length = 0;
+        ui.selection = { layerId: wait.layerId, id: object.id };
+        changed();
+        placed = object.id;
       }
     }
   } else if ((done.kind === 'move' || done.kind === 'resize') && done.changed) {
@@ -1448,7 +1644,25 @@ function endDrag(event) {
     changed();
   }
   requestRender();
-  if (placed) focusNumber(placed);
+  if (placed || done.refocus) focusNumber(placed || done.refocus);
+}
+
+// The start of a move or a resize of an object by the pointer.
+function grab(id, target, handle, point) {
+  const made = { id, kind: handle ? 'resize' : 'move', handle: handle && handle.name, from: point, layer: target.layer, object: target.object, before: snapshot(), changed: false };
+  if (handle && target.object.type === 'pin') {
+    // The end being dragged keeps its distance from the pointer; a new tip starts under it.
+    const end = handle.name.length === 2 ? handle : handle.name === 'number' ? target.object : tipOf(target.object) || point;
+    made.offset = { x: end.x - point.x, y: end.y - point.y };
+  }
+  return made;
+}
+
+// A handle of the selected number that has an arrow, a box or a circle, if the point is on one.
+function endHandle(point) {
+  const found = selected();
+  const handle = found && found.object.type === 'pin' && tipOf(found.object) && handleAt(found.object, point);
+  return handle ? { found, handle } : null;
 }
 
 view.addEventListener('pointerup', endDrag);
@@ -1493,6 +1707,7 @@ const madeSize = (tool) => round(toolSize(tool) * pageScale(page()));
 function setTool(tool) {
   finishText();
   endDrag();
+  if (tool !== ui.tool) shapeWait = null;
   if (tool !== ui.tool && ui.tool !== 'pick') ui.lastTool = ui.tool;
   ui.tool = tool;
   if (tool !== 'select') ui.selection = null;
@@ -1821,6 +2036,7 @@ function restoreView(layerId) {
 function showPage(id) {
   finishText();
   endDrag();
+  shapeWait = null;
   saveView();
   ui.pageId = id;
   ui.selection = null;
@@ -3098,6 +3314,7 @@ function showBridgeButtons() {
   $('btn-open').hidden = !(bridge() && bridge().open_sketch);
   refreshCaptures();
   readClaude();
+  pollClaude(); // at once, not at the next round
 }
 
 function showArea(shown) {
@@ -3383,7 +3600,7 @@ $('btn-picture-close').addEventListener('click', () => $('dlg-picture').close())
 // ---------------------------------------------------------------- send panel and your AI's question
 
 // `picked` is a choice made by hand since this sketch was opened; it is also remembered for the next.
-const send = { choice: null, picked: null, listeners: [], claude: [], line: [], moved: {}, polled: false, states: {}, last: null, busy: false };
+const send = { choice: null, picked: null, listeners: [], claude: [], line: [], moved: {}, start: { offered: false, projects: [] }, project: readStored('project', ''), polled: false, looking: Boolean(bridgeToken()), states: {}, last: null, busy: false };
 // Claude sessions are listed and sent to only through the window, never by the page's server.
 const hasClaude = () => Boolean(bridge() && bridge().claude_poll);
 
@@ -3403,25 +3620,35 @@ function claudeLabel(c) {
   return c.joined ? label : `${label}: joins after its next reply`;
 }
 
+// The chosen folder of a new Claude session, if it is one that is listed.
+const project = () => send.start.projects.find((p) => p.path === send.project);
+
 // The "Send to" list, in order: sessions that wait for this very sketch, Claude sessions, other
-// sessions that run `wait`, and a new session.
+// sessions that run `wait`, a new Claude session where claude: links have a program, and a new
+// session by a line to paste.
 function sendOptions() {
+  // In the window, until the bridge has said which sessions there are.
+  if (send.looking) return [{ key: '', name: '', label: 'Looking for sessions...', off: true, looking: true }];
   const wait = (l) => ({ key: `wait:${l.id}`, name: l.label || l.id, label: `${l.label || l.id} (waiting)`, wait: l.id, asked: Boolean(doc.id) && l.sketch === doc.id });
   const waits = eligible().map(wait);
   return [
     ...waits.filter((w) => w.asked),
     ...send.claude.map((c) => ({ key: `claude:${c.id}`, name: c.name, label: claudeLabel(c), session: c.id, off: !c.joined })),
     ...waits.filter((w) => !w.asked),
-    { key: 'new', name: 'New session', label: 'New session' },
+    ...(send.start.offered ? [{ key: 'start', name: 'New Claude session', label: 'New Claude session', start: true, off: !project() || project().gone }] : []),
+    { key: 'paste', name: 'New session (line to paste)', label: 'New session (line to paste)', paste: true },
   ];
 }
 
 // Where a send goes now. A chosen session that is gone stays chosen, as `gone`: nothing else is
 // ever picked in its place.
 function chosenTo(options = sendOptions()) {
+  if (send.looking) return options[0];
   const waiting = options.find((o) => o.wait);
   let want = send.picked || (options[0].asked && options[0]) || readStored('sendTo', null)
     || (doc.ask && waiting) || { key: 'new' };
+  // 'new' is a new session by default, and what 2.1 stored: by link where that is offered.
+  if (want.key === 'new' || (want.key === 'start' && !send.start.offered)) want = { key: send.start.offered ? 'start' : 'paste' };
   // After /clear the session has a new ID, and the choice goes with it.
   let id = String(want.key).startsWith('claude:') ? want.key.slice(7) : '';
   for (let step = 0; step < 100 && send.moved[id]; step += 1) id = send.moved[id];
@@ -3462,16 +3689,77 @@ function refreshSendTo() {
   options.forEach((o, i) => {
     const option = select.options[i];
     if (option.textContent !== o.label) option.textContent = o.label;
-    option.disabled = Boolean(o.off);
+    // A new session stays choosable without its project: that is chosen after it.
+    option.disabled = Boolean(o.off) && !o.start;
   });
   if (select.value !== to.key) select.value = to.key;
   let info = '';
-  if (to.gone) info = send.polled ? `${to.name} has closed. Choose where to send.` : 'Looking for sessions';
+  if (to.looking) info = '';
+  else if (to.gone) info = send.polled ? `${to.name} has closed. Choose where to send.` : 'Looking for sessions';
+  else if (to.start) info = !to.off ? 'The Claude app opens with it filled in. Press Enter there to start.'
+    : project() ? 'That folder has gone. Choose another.' : 'Choose a project first.';
   else if (to.off) info = 'This session joins after its next reply.';
-  else if (to.key === 'new' && !eligible().length) info = 'It is saved, and you get a line to paste into a new session.';
-  $('send-info').textContent = info;
+  else if (to.paste && !eligible().length) info = 'It is saved, and you get a line to paste into a new session.';
+  if ($('send-info').textContent !== info) $('send-info').textContent = info;
+  refreshStart(to);
   return to;
 }
+
+// The project and name of a new Claude session.
+function refreshStart(to) {
+  $('start-part').hidden = !to.start;
+  if (!to.start) return;
+  const { projects } = send.start;
+  const select = $('project');
+  const label = (p) => {
+    const shared = projects.filter((o) => o.name.toLowerCase() === p.name.toLowerCase()).length > 1;
+    return `${shared ? `${p.name} (${p.path})` : p.name}${p.gone ? ' (gone)' : ''}`;
+  };
+  const options = [['', 'Choose a project'], ...projects.map((p) => [p.path, label(p)])];
+  const signature = JSON.stringify(options);
+  if (select.dataset.signature !== signature) {
+    select.dataset.signature = signature;
+    select.replaceChildren(...options.map(([value, text]) => {
+      const option = new Option(text, value);
+      option.title = value;
+      return option;
+    }));
+  }
+  const chosen = project() ? send.project : '';
+  if (select.value !== chosen) select.value = chosen;
+  select.title = chosen;
+  // Only a connection of this version can name the session.
+  const named = Boolean(claudeSettings && claudeSettings.connected);
+  $('session-name').disabled = !named;
+  let note = '';
+  if (!named) {
+    note = !claudeSettings || !(claudeSettings.offered || claudeSettings.old) ? 'Naming needs the connection to Claude, which the installed program makes.'
+      : claudeSettings.old ? 'Naming needs the connection brought up to date: press Update Claude connection.'
+        : 'Naming needs the connection to Claude: press Connect to Claude.';
+  }
+  if ($('name-info').textContent !== note) $('name-info').textContent = note;
+}
+
+function chooseProject(path) {
+  send.project = path;
+  store('project', path);
+  refreshSend();
+  pollClaude(); // whether it is there
+}
+$('project').addEventListener('change', () => chooseProject($('project').value));
+$('btn-browse').addEventListener('click', async () => {
+  try {
+    const { folder } = await askClaude('claude_browse');
+    if (!folder) return;
+    // Listed at once; the next poll says the rest.
+    if (!send.start.projects.some((p) => p.path === folder)) {
+      send.start.projects = [...send.start.projects, { path: folder, name: folder.split(/[\\/]/).filter(Boolean).pop() || folder, gone: false }];
+    }
+    chooseProject(folder);
+  } catch (error) {
+    toast(error.message);
+  }
+});
 
 // [by the button, under a screenshot and in the list of waiting sends]
 const STATES = {
@@ -3482,6 +3770,11 @@ const STATES = {
   missed: ['Claude has not picked this up. Type anything in that session and it will arrive', 'Not delivered'],
   old: ['It has waited a day, so it is not sent by itself. Press Send again or Cancel', 'Waiting for you'],
   cancelled: ['Cancelled', 'Cancelled'],
+  starting: ['Press Enter in the Claude app to start it', 'Press Enter in Claude'],
+  started: ['Started', 'Started'],
+  // A new session of which the program cannot know, and one it no longer follows.
+  opened: ['Opened in the Claude app. Press Enter there if you have not', 'Opened in Claude'],
+  lapsed: ['Saved. If no session was started, paste the line into one', 'Saved'],
 };
 const isClosed = (id) => send.polled && !send.claude.some((c) => c.id === id);
 
@@ -3491,21 +3784,44 @@ function showSendState() {
   const p = page();
   const number = send.last ? send.last.number : p && p.sent && p.sent.send;
   const state = send.states[number];
+  const kind = state ? state.state : send.last && send.last.start ? send.last.state : 'waiting';
+  // A new session that may still be started by its link.
+  const pending = kind === 'starting' || kind === 'opened';
+  const start = pending ? (state && state.start) || send.last.start : null;
+  const problem = (pending || kind === 'lapsed') && send.last && send.last.problem;
+  // Where nobody can know that it has not started, Open again asks first.
+  $('btn-open-again').dataset.ask = kind === 'opened' && !problem ? 'yes' : '';
+  $('btn-open-again').hidden = !start || !hasClaude();
+  $('btn-open-again').dataset.start = start || '';
   if (!state && !send.last) {
+    $('paste-box').hidden = true;
     if ($('send-result').dataset.state) $('send-result').textContent = $('send-result').dataset.state = '';
     return;
   }
   const name = state && send.claude.find((c) => c.id === state.session);
   const what = send.last ? `${send.last.many} (number ${number}) to ${send.last.name}` : `Send ${number}${name ? ` to ${name.name}` : ''}`;
-  const gone = state && !['delivered', 'cancelled'].includes(state.state) && isClosed(state.session);
-  const text = `${what}: ${gone ? 'That session has closed. It is kept in line in case it is opened again' : STATES[state ? state.state : 'waiting'][0]}.`;
+  const gone = state && state.session && !['delivered', 'cancelled'].includes(state.state) && isClosed(state.session);
+  const text = problem ? `${what}: saved. ${problem}. ${pending ? 'Press Open again, or paste the line.' : 'Paste the line into a session.'}`
+    : `${what}: ${gone ? 'That session has closed. It is kept in line in case it is opened again' : STATES[kind][0]}.`;
   if ($('send-result').textContent !== text) $('send-result').textContent = text;
   $('send-result').dataset.state = text;
-  if (send.last) {
-    $('paste-line').value = send.last.paste;
-    $('paste-box').hidden = !gone;
-  }
+  const line = (send.last && send.last.paste) || (state && state.paste);
+  if (line) $('paste-line').value = line;
+  $('paste-box').hidden = !line || !(gone || pending || kind === 'lapsed');
 }
+
+$('btn-open-again').addEventListener('click', async () => {
+  const { start, ask } = $('btn-open-again').dataset;
+  if (ask && !(await confirmed('It may have started already. Opening it again could start a second session.', 'Open again'))) return;
+  try {
+    await askClaude('claude_open', start);
+    if (send.last) send.last.problem = '';
+    toast('Opened in the Claude app.');
+  } catch (error) {
+    toast(error.message);
+  }
+  refreshSend();
+});
 
 const waitingRows = new Map(); // "sketch send" -> the elements of its row
 
@@ -3581,13 +3897,15 @@ async function pollClaude() {
   const target = doc;
   let found;
   try {
-    found = await askClaude('claude_poll', target.id && target.revision ? target.id : null);
+    found = await askClaude('claude_poll', target.id && target.revision ? target.id : null, send.project || null);
   } catch {
     return; // the last known states stay
   }
   send.claude = found.sessions;
   send.line = found.line;
   send.moved = found.moved;
+  send.start = found.start;
+  send.looking = false;
   if (doc === target) send.states = found.sends;
   for (const p of doc.pages) if (cards.has(p.id)) showCardState(cards.get(p.id), p);
   refreshSend();
@@ -3613,8 +3931,10 @@ let claudeSettings = null; // {file, connected, addition, stamp, refused, warnin
 
 function showClaude() {
   const button = $('btn-claude');
-  button.hidden = !claudeSettings || !(claudeSettings.offered || claudeSettings.connected);
-  button.textContent = claudeSettings && claudeSettings.connected ? 'Disconnect from Claude' : 'Connect to Claude';
+  button.hidden = !claudeSettings || !(claudeSettings.offered || claudeSettings.connected || claudeSettings.old);
+  button.textContent = claudeSettings && claudeSettings.connected ? 'Disconnect from Claude'
+    : claudeSettings && claudeSettings.old ? 'Update Claude connection' : 'Connect to Claude';
+  refreshSendTo();
 }
 
 async function readClaude() {
@@ -3633,23 +3953,29 @@ $('btn-claude').addEventListener('click', async () => {
   await readClaude(); // as the file is now
   const found = claudeSettings;
   if (!found) return;
-  const title = found.connected ? 'Disconnect from Claude' : 'Connect to Claude';
+  const title = found.connected ? 'Disconnect from Claude' : found.old ? 'Update Claude connection' : 'Connect to Claude';
   $('claude-title').textContent = title;
-  $('claude-text').textContent = found.connected
+  $('btn-claude-remove').hidden = !found.old;
+  $('claude-text').textContent = found.old
+    ? `The connection in\n${found.file}\nis from an earlier version, and goes on working until you change it. This is how its entries will be, with one more that looks for the program's own reference in a prompt, so that a new session can be named. Everything else in the file keeps its value and order.`
+    : found.connected
     ? `These entries are taken out of\n${found.file}\nEverything else in the file keeps its value and order. The waiting processes end.`
     : `This is added to\n${found.file}\nEverything else in the file keeps its value and order, and a copy of the file is kept beside it the first time. Each open Claude session then runs one small waiting process.`;
   $('claude-addition').textContent = found.addition;
   $('claude-error').textContent = found.refused || found.warning || '';
-  $('btn-claude-do').textContent = found.connected ? 'Disconnect' : 'Connect';
-  $('btn-claude-do').disabled = Boolean(found.refused);
+  $('btn-claude-do').textContent = found.connected ? 'Disconnect' : found.old ? 'Update' : 'Connect';
+  // From source nothing is connected, only taken out.
+  $('btn-claude-do').disabled = Boolean(found.refused) || !(found.connected || found.offered);
   $('dlg-claude').showModal();
   $('btn-claude-cancel').focus();
 });
 
 $('btn-claude-cancel').addEventListener('click', () => $('dlg-claude').close());
 
-$('btn-claude-do').addEventListener('click', async () => {
-  const connect = !claudeSettings.connected;
+$('btn-claude-do').addEventListener('click', () => changeClaude(!claudeSettings.connected));
+$('btn-claude-remove').addEventListener('click', () => changeClaude(false));
+
+async function changeClaude(connect) {
   $('btn-claude-do').disabled = true;
   try {
     const found = await (connect
@@ -3663,7 +3989,7 @@ $('btn-claude-do').addEventListener('click', async () => {
   } catch (error) {
     $('claude-error').textContent = error.message;
   }
-});
+}
 
 // Marks a page wherever it is kept, so that undo cannot bring back an old mark.
 function markSent(id, marks) {
@@ -3702,9 +4028,9 @@ async function sendSketch(ticked) {
     await uploadImages(sketch.id, pages);
     await picturesReady(chosen);
     const request = {
-      target: to.key === 'new' ? 'new' : 'this',
+      target: to.paste ? 'new' : 'this',
       // A session that waits passes a send for a new session on, as it does its own.
-      listener: to.wait || (to.key === 'new' && waiting ? waiting.id : null),
+      listener: to.wait || (to.paste && waiting ? waiting.id : null),
       session: to.session || null,
       choice,
       notes,
@@ -3719,11 +4045,16 @@ async function sendSketch(ticked) {
       const drawn = marked || !original ? await uploadBlob(sketch.id, await canvasBlob(flattenOnce(p))) : null;
       request.pages.push({ id: p.id, name: p.name, note: p.note || '', marked, drawn, original, layers: p.layers.filter((l) => l.visible && l !== base).map((l) => l.name), pins: pinsOf(p) });
     }
-    const answer = request.session
-      ? await askClaude('claude_send', sketch.id, request)
-      : await sendJson(`/api/sketches/${sketch.id}/send`, 'POST', request);
+    const answer = to.start
+      ? await askClaude('claude_start', sketch.id, { choice, notes, pages: request.pages, folder: send.project, name: $('session-name').value })
+      : request.session
+        ? await askClaude('claude_send', sketch.id, request)
+        : await sendJson(`/api/sketches/${sketch.id}/send`, 'POST', request);
     const many = chosen.length ? `${chosen.length} screenshot${chosen.length === 1 ? '' : 's'}` : 'your answer with no screenshots';
-    if (answer.queued) {
+    if (answer.start) {
+      send.last = { sketch: sketch.id, number: answer.send, many, name: 'a new Claude session', paste: answer.paste, start: answer.start, state: answer.state, problem: answer.problem };
+      $('session-name').value = '';
+    } else if (answer.queued) {
       send.last = { sketch: sketch.id, number: answer.send, many, name: to.name, paste: answer.paste };
     } else if (answer.delivered) {
       $('send-result').textContent = `Sent ${many} (number ${answer.send}). The listening session has it.`;
@@ -3769,7 +4100,7 @@ $('send-to').addEventListener('change', () => {
 // A line that is pasted by hand takes the send out of the line, so that it does not arrive twice.
 function lineTaken() {
   const last = send.last;
-  if (last && last.sketch && hasClaude()) actOnSend('claude_cancel', last.sketch, last.number);
+  if (last && last.sketch && !last.start && hasClaude()) actOnSend('claude_cancel', last.sketch, last.number);
 }
 $('paste-line').addEventListener('copy', lineTaken);
 $('btn-paste-copy').addEventListener('click', async () => {
@@ -3904,6 +4235,16 @@ document.addEventListener('keydown', (event) => {
     view.style.cursor = 'grab';
     requestRender();
   } else if (event.key === 'Escape') {
+    const wait = shaping();
+    if (wait) {
+      event.preventDefault();
+      shapeWait = null; // the number stays, a plain one, and its text is next
+      if (drag && drag.kind === 'shape') drag = null;
+      ui.selection = { layerId: wait.layerId, id: wait.object.id };
+      refresh();
+      focusNumber(wait.object.id);
+      return;
+    }
     if (drag && drag.kind === 'draw' && drag.live.objects[0].type === 'pin') {
       drag = null; // the pin being placed is dropped
       requestRender();
@@ -3991,6 +4332,8 @@ async function start() {
   window.addEventListener('resize', applyScale);
   showSaveState();
   refreshSend();
+  // A bridge that never answers does not keep Send off: then it is what is known.
+  if (send.looking) setTimeout(() => { send.looking = false; refreshSend(); }, 10000);
   pollListeners();
   showBridgeButtons(); // if the window's bridge was there before this ran
   const id = new URLSearchParams(window.location.search).get('sketch');

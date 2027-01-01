@@ -1,4 +1,5 @@
-"""Claude Code: the hooks in its settings, its open sessions, and the process that waits in each one.
+"""Claude Code: the hooks in its settings, its open sessions, the process that waits in each one, and
+new sessions started by a link into the Claude app.
 docs/design.md describes them.
 
 The data folder is read and written only through store.py. What is read of Claude's own folder is its
@@ -14,8 +15,10 @@ import stat
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 sys.dont_write_bytecode = True
+import prompted
 import store
 
 CLI = "ai-screenshot-companion-cli.exe"
@@ -24,7 +27,12 @@ HOOK = "claude-hook"
 HOOK_SECONDS = 14 * 24 * 3600
 EVENTS = {"SessionStart": {"asyncRewake": True, "timeout": HOOK_SECONDS},
           "Stop": {"asyncRewake": True, "timeout": HOOK_SECONDS},
-          "SessionEnd": {"timeout": 10}}
+          "SessionEnd": {"timeout": 10},
+          # Claude Code waits for this one before it takes the prompt.
+          "UserPromptSubmit": {"timeout": 5}}
+# Claude's desktop app fills in a new session from this. It never sends it: the person presses Enter.
+LINK = "claude://code/new?"
+MOST_LINK = 2000  # a link stays under this many characters
 POLL_SECONDS = 0.5
 JOIN_SECONDS = 5.0  # a new session's file may come a moment after its hook
 # CLAUDE_CODE_ENTRYPOINT of a session a person is in: a terminal's and the desktop app's.
@@ -104,7 +112,7 @@ def open_sessions(sketches: store.Store) -> list[dict]:
             info = {}
         if _interactive(info):
             add(session_id, info, record.get("cwd"), True, record["waiting"])
-    if connected():
+    if joins():
         for pid, info in files.items():
             session_id = info["sessionId"]
             if (session_id not in joined and store.ID.fullmatch(session_id) and _interactive(info)
@@ -116,6 +124,116 @@ def open_sessions(sketches: store.Store) -> list[dict]:
 def unattended(sessions: list[dict]) -> set[str]:
     """Those that pick nothing up by themselves: not busy, and no process waits for them."""
     return {each["id"] for each in sessions if each["state"] != "busy" and not each["waiting"]}
+
+
+# ---- new sessions, by a link into the Claude app
+
+
+def link_program() -> bool:
+    """Whether some program on this computer opens claude: links."""
+    if os.name != "nt":
+        return False
+    import ctypes
+
+    size = ctypes.c_uint32(1024)
+    name = ctypes.create_unicode_buffer(size.value)
+    # ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME: also answers for an app from the Store.
+    return ctypes.WinDLL("shlwapi").AssocQueryStringW(0x1000, 4, "claude", "open", name,
+                                                      ctypes.byref(size)) == 0
+
+
+def open_link(url: str) -> None:
+    """Hands the link to Windows, which starts the program that has claude: links. No shell. The
+    only place a link is opened, and the tests stand in for it."""
+    if not url.startswith(LINK):
+        raise ValueError("not a link of ours")
+    os.startfile(url)
+
+
+def _drive(path: str) -> int | None:
+    """What Windows calls the drive of a full path given by a drive letter, 1 being none there.
+    None for any other path."""
+    if not re.match(r"[A-Za-z]:[\\/]", path) or any(ord(c) < 32 for c in path):
+        return None
+    if os.name != "nt":
+        return 3
+    import ctypes
+
+    return ctypes.windll.kernel32.GetDriveTypeW(path[:2] + "\\")
+
+
+def _local(path: str) -> bool:
+    """A full path on a drive of this computer: no network or device path, and no relative one."""
+    # Removable, fixed, CD or RAM disk: not a network drive, and not a letter with nothing behind it.
+    return _drive(path) in (2, 3, 5, 6)
+
+
+def project_folder(path: object) -> Path:
+    """The folder a new session may start in, resolved. StoreError if it may not."""
+    if not isinstance(path, str) or not path:
+        raise store.StoreError("Choose a project folder first")
+    if _drive(path) == 1:
+        raise store.StoreError(f"That folder has gone: {path}", 409)
+    if not _local(path):
+        raise store.StoreError(f"A project is a folder on this computer, given in full: {path}")
+    try:
+        real = Path(path).resolve(strict=True)
+        gone = not real.is_dir()
+    except (OSError, RuntimeError, ValueError):
+        gone = True
+    if gone:
+        raise store.StoreError(f"That folder has gone: {path}", 409)
+    if not _local(str(real)):
+        raise store.StoreError(f"That folder leads off this computer: {path}")
+    return real
+
+
+def projects(sketches: store.Store, chosen: object = None) -> list[dict]:
+    """The folders a new session is offered in: {"path", "name", "gone"}. Those of the open and
+    joined sessions, then those used here, then the chosen one, which keeps the spelling the page
+    has for it and is listed even when its drive is not there."""
+    found = [record.get("cwd") for record in sketches.sessions().values()]
+    found += [info.get("cwd") for pid, info in session_files().items()
+              if _interactive(info) and _alive(pid, info)]
+    found = sorted((each for each in found if isinstance(each, str)), key=lambda each: Path(each).name.lower())
+    key = lambda path: os.path.normcase(os.path.normpath(path))
+    listed = {}
+    for each in [*found, *sketches.projects()]:
+        if _local(each):
+            listed.setdefault(key(each), each)
+    if isinstance(chosen, str) and (_local(chosen) or _drive(chosen) == 1):
+        listed[key(chosen)] = chosen
+    return [{"path": path, "name": Path(path).name or path, "gone": not os.path.isdir(path)}
+            for path in listed.values()]
+
+
+def start_url(folder: Path, brief: Path, ref: str) -> str:
+    """The link. Its text is the person's own prompt once they press Enter, so nothing in it comes
+    from a sketch: no title, which a stranger's file could choose, and no note."""
+    text = ("AI-Screenshot-Companion has marked-up screenshots for you. Read this file and look at "
+            f"the pictures beside it, then do what its notes ask:\n{brief}\nReference {ref}")
+    return (f"{LINK}folder={quote(str(folder), safe='', errors='replace')}"
+            f"&q={quote(text, safe='', errors='replace')}")
+
+
+def open_start(sketches: store.Store, ref: object) -> None:
+    """Opens the link of a start that no session has taken up yet."""
+    entry = sketches.start(ref)
+    if not entry or "used" in entry:
+        raise store.StoreError("That start has been used, or is more than a week old", 409)
+    folder = project_folder(entry.get("folder"))
+    brief = sketches.send_folder(entry) / "brief.md"
+    if not brief.is_file():
+        raise store.StoreError("The files of that send have gone", 409)
+    url = start_url(folder, brief, entry["ref"])
+    if len(url) >= MOST_LINK:
+        sketches.drop_start(entry["ref"])  # it can never be opened
+        raise store.StoreError("The folder's path and the data folder's are too long for a link "
+                               "into the Claude app")
+    try:
+        open_link(url)
+    except OSError as problem:
+        raise store.StoreError(f"The Claude app could not be opened ({problem.strerror or problem})", 502) from None
 
 
 # ---- the hook
@@ -198,21 +316,45 @@ def _wait(sketches: store.Store, given: dict, out) -> int:
     return 2
 
 
-def hook() -> int:
+def _prompted(sketches: store.Store, given: dict, out) -> int:
+    """The prompt hook: the first prompt that carries the reference of a start names its session and
+    marks the send delivered. Nothing of the prompt is kept."""
+    prompt = given.get("prompt")
+    if os.environ.get("CLAUDE_CODE_ENTRYPOINT") not in ENTRYPOINTS or not isinstance(prompt, str):
+        return 0
+    for ref in prompted.REFERENCE.findall(prompt)[:5]:
+        entry = sketches.use_start(ref)
+        if entry:
+            name = store.session_name(entry.get("name", ""))
+            if name and not given.get("session_title"):  # a name the person gave stays
+                out.write(json.dumps({"hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit", "sessionTitle": name}}).encode("ascii"))
+                out.flush()
+            break
+    return 0
+
+
+def hook(raw: bytes | None = None) -> int:
     """The command Claude Code runs. Exit 2 with the message on stderr wakes the session. Everything
-    else, and every failure, is exit 0 with nothing printed: it must never disturb a session."""
+    else, and every failure, is exit 0: it must never disturb a session. Only the prompt hook ever
+    prints anything else, and only a new session's name."""
     sketches = None
+    given = None
     try:
         sketches = store.Store()
         # This process lives as long as the session, and must not hold the project's folder.
         if os.environ.get("CLAUDE_CONFIG_DIR"):
             os.environ["CLAUDE_CONFIG_DIR"] = os.path.abspath(os.environ["CLAUDE_CONFIG_DIR"])
         os.chdir(Path(sys.executable).anchor)
-        given = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+        given = json.loads((sys.stdin.buffer.read() if raw is None else raw).decode("utf-8-sig"))
+        if given.get("hook_event_name") == "UserPromptSubmit":
+            return _prompted(sketches, given, sys.stdout.buffer)
         return _wait(sketches, given, sys.stderr.buffer)
     except BaseException as problem:  # noqa: B036 - nothing may reach the session
         try:
-            sketches.log(f"claude-hook: {type(problem).__name__}: {problem}\n")
+            # What went wrong with a prompt, or with what could not be read, may quote the prompt.
+            telling = isinstance(given, dict) and given.get("hook_event_name") != "UserPromptSubmit"
+            sketches.log(f"claude-hook: {type(problem).__name__}{f': {problem}' if telling else ''}\n")
         except BaseException:  # noqa: B036
             pass
         return 0
@@ -347,20 +489,41 @@ def _stamp(raw: bytes | None) -> str:
     return "none" if raw is None else hashlib.sha256(raw).hexdigest()
 
 
-def connected() -> bool:
-    """Whether the settings hold exactly what Connect would put there."""
+def connection() -> str | None:
+    """"current" where the settings hold exactly what Connect would put there; "old" where they hold
+    something of ours that it would change, as 2.1.0 left them; else None."""
     try:
         _, raw, data = _read_settings()
-        return raw is not None and _edited(data, True) == data
+    except (store.StoreError, OSError):
+        return None
+    if raw is None:
+        return None
+    if _edited(data, True) == data:
+        return "current"
+    return "old" if _edited(data, False) != data else None
+
+
+def connected() -> bool:
+    return connection() == "current"
+
+
+def joins() -> bool:
+    """Whether open sessions will join: the entries that wait are there as they should be, whether
+    or not the rest is."""
+    try:
+        data = _read_settings()[2]
     except (store.StoreError, OSError):
         return False
+    return all(any(_entry(event) in group.get("hooks", []) for group in data.get("hooks", {}).get(event, [])
+                   if isinstance(group, dict) and isinstance(group.get("hooks"), list))
+               for event in ("SessionStart", "Stop"))
 
 
 def settings_state() -> dict:
     """What the window shows before Connect or Disconnect: {"file", "connected", "addition",
     "stamp", "refused", "warning"}."""
     path = config_dir() / "settings.json"
-    found = {"file": str(path), "connected": False, "offered": offered(), "stamp": "", "refused": None,
+    found = {"file": str(path), "connected": False, "old": connection() == "old", "offered": offered(), "stamp": "", "refused": None,
              "warning": None,
              "addition": json.dumps({"hooks": {event: [{"hooks": [_entry(event)]}] for event in EVENTS}},
                                     indent=2)}
@@ -422,5 +585,6 @@ def disconnect(sketches: store.Store) -> str:
     finally:
         sketches.remove_sessions()
         sketches.clear_line()
+        sketches.clear_starts()
     return f"Disconnected from Claude Code: {config_dir() / 'settings.json'}" if changed else \
         "Claude Code was not connected."

@@ -3,22 +3,28 @@
 Installed: ai-screenshot-companion-cli.exe ...   From source: python companion.py ...
 """
 
-import argparse
-import secrets
-import signal
 import sys
-import time
-from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-# Claude Code's hook runs all day in every open session: it loads only what it needs, and no
-# argument may make it print or exit with anything but 0 and 2.
+# Claude Code's hooks run all day in every open session, one of them before every prompt: they load
+# only what they need, and no argument may make them print or exit with anything but 0 and 2.
 if __name__ == "__main__" and (sys.argv[1:3] == ["--version", "claude-hook"]
                                or sys.argv[1:2] == ["claude-hook"]):
+    import prompted
+
+    given = sys.stdin.buffer.read()
+    if prompted.nothing_to_do(given):
+        sys.exit(0)
     import claude
 
-    sys.exit(claude.hook())
+    sys.exit(claude.hook(given))
+
+import argparse
+import secrets
+import signal
+import time
+from pathlib import Path
 
 import claude
 import control
@@ -189,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
     # Never exit 2 for no arguments: a Claude Code too old for a hook's `args` would run it so.
     if not (sys.argv[1:] if argv is None else argv):
-        print("Add --help to see the commands.")
+        print("Add --help to see the commands.", file=sys.stderr)
         return 0
     try:
         args = parse(argv)

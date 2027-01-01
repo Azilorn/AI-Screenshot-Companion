@@ -46,10 +46,12 @@ OLD_SKETCHES = "sketches"
 # What the program itself makes in the data folder, and so all that remove-data takes away.
 # SESSIONS holds the Claude sessions that joined; LINE, the sends waiting for them.
 SESSIONS, LINE = "claude", "line"
-OWN_FOLDERS = (SKETCHES, OLD_SKETCHES, SENT, UNSAVED, OLD_FORMAT, SESSIONS, LINE, "listeners", "webview")
+# And STARTS, the new Claude sessions that the window asked for by a link.
+STARTS = "start"
+OWN_FOLDERS = (SKETCHES, OLD_SKETCHES, SENT, UNSAVED, OLD_FORMAT, SESSIONS, LINE, STARTS, "listeners", "webview")
 _OWN = (r"(app-\d{1,5}\.json|window\.json|app\.log|settings\.json|approvals\.json|known\.json"
         r"|converted\.json|convert\.lock"
-        r"|known\.lock|converting\.json|line\.lock|closed\.json)")
+        r"|known\.lock|converting\.json|line\.lock|closed\.json|projects\.json)")
 OWN_FILES = re.compile(rf"{_OWN}|\.{_OWN}\.[0-9a-f]{{8}}\.tmp")
 DEFAULT_PORT = 8797 if TEST else 8766
 # Seconds Setup and the uninstaller wait for a data folder in use. The web view was measured to hold
@@ -74,6 +76,10 @@ TOUCH_SECONDS = 2.0  # how often a Claude session's waiter shows it is alive
 SESSION_STALE_SECONDS = 7.0  # and after how long without that it counts as gone
 CLEAR_SECONDS = 60.0  # between a session's /clear and the start of the one after it
 MOVED_SECONDS = 30 * 24 * 3600  # how long the choice of a cleared session is still followed
+START_SECONDS = 7 * 24 * 3600  # how long a new session's start is kept for its first prompt
+PROMPT_LOCK_SECONDS = 1.0  # the prompt hook holds up the person's prompt, so it waits no longer
+MOST_NAME = 100  # characters of a session's name
+MOST_PROJECTS = 10  # folders used for a new session that are remembered
 MOST_ROW = 64 * 1024 * 1024  # of a transcript
 # In the row Claude writes when it keeps a wake for the person's next prompt.
 WAKE_LIMIT = b"started no turn: hook wake limit reached"
@@ -152,15 +158,25 @@ def check_image_name(value: object) -> str:
     return value
 
 
+PIN_SHAPES = {"box": "box", "ellipse": "circle"}  # as kept, and as the brief says it
+
+
 def check_pins(value: object) -> list[dict]:
     """The numbered pins of a sent page: where each number is, and where its arrow points."""
     if not isinstance(value, list) or len(value) > MAX_PINS:
         raise StoreError(f"Page 'pins' must be a list of at most {MAX_PINS}")
     for pin in value:
         keys = {"number", "x", "y"}
-        if isinstance(pin, dict) and ("x2" in pin or "y2" in pin):
+        ends = set()
+        if isinstance(pin, dict) and ("shape" in pin or "around" in pin):
+            ends = {"shape", "around"}  # a box or circle, by the corners around it
+            around = pin.get("around")
+            if not (pin.get("shape") in PIN_SHAPES and isinstance(around, list) and len(around) == 4
+                    and all(type(each) is int and abs(each) <= MAX_PIN_VALUE for each in around)):
+                raise StoreError("A pin's 'shape' is 'box' or 'ellipse', with four whole numbers 'around' it")
+        elif isinstance(pin, dict) and ("x2" in pin or "y2" in pin):
             keys |= {"x2", "y2"}
-        if not (isinstance(pin, dict) and set(pin) - {"text"} == keys
+        if not (isinstance(pin, dict) and set(pin) - {"text"} - ends == keys
                 and all(type(pin[k]) is int and abs(pin[k]) <= MAX_PIN_VALUE for k in keys)):
             raise StoreError("A pin needs whole numbers 'number', 'x' and 'y', and may add 'x2', 'y2' "
                              "and 'text'")
@@ -181,6 +197,14 @@ def plain(text: str) -> str:
     the person that the AI still reads. The tag block, which can spell out text, is all such."""
     return "".join(c for c in text if c in JOINERS
                    or not ("\U000e0000" <= c <= "\U000e007f" or unicodedata.category(c) == "Cf"))
+
+
+def session_name(value: object) -> str:
+    """A new session's name as it is used: one line, without control or invisible characters."""
+    if not isinstance(value, str) or len(value) > 10 * MOST_NAME:
+        raise StoreError(f"A session's name is text of at most {MOST_NAME} characters")
+    text = "".join(c for c in plain(pin_text(value)) if unicodedata.category(c) != "Cs")
+    return " ".join(text.split())[:MOST_NAME].strip()
 
 
 def _fresh(since: float, seconds: float) -> bool:
@@ -476,6 +500,11 @@ def _repair_object(found: dict) -> dict | None:
         if "x2" in found or "y2" in found:
             if not (take("x2") and take("y2")):
                 good.pop("x2", None)
+        if found.get("shape") in ("box", "ellipse") and "x2" in good and "y2" in good:
+            if take("w", 1, MOST_COORDINATE) and take("h", 1, MOST_COORDINATE):
+                good["shape"] = found["shape"]
+            else:
+                good.pop("w", None)
         return good
     return None
 
@@ -498,7 +527,7 @@ def repair_objects(pages: list[dict]) -> int:
                 if "id" not in good:
                     good["id"] = f"o{secrets.token_hex(4)}"
                 wrong += any(key not in good or good[key] != found[key] for key in found if key in
-                             ("color", "size", "fill", "points", "x", "y", "x1", "y1", "x2", "y2",
+                             ("color", "size", "fill", "points", "x", "y", "x1", "y1", "x2", "y2", "shape", "w", "h",
                               "width", "height", "text", "number", "rect"))
                 kept.append(good)
             layer["objects"] = kept
@@ -1435,6 +1464,7 @@ class Store:
                     path.unlink()
                     if path.parent.parent.name == UNSAVED:
                         path.parent.rmdir()  # once it is empty
+        self.tidy_starts()
 
     # ---- sends
 
@@ -1507,18 +1537,22 @@ class Store:
                       key=lambda path: path.name)
 
     @contextlib.contextmanager
-    def _only_one(self, name: str):
-        """Keeps two processes out of the same work. The lock ends with the process."""
+    def _only_one(self, name: str, seconds: float | None = None):
+        """Keeps two processes out of the same work. The lock ends with the process. With `seconds`,
+        TimeoutError after that long."""
         with open(self.root / name, "a+b") as file:
             if os.name == "nt":
                 import msvcrt
 
                 file.seek(0)
+                deadline = None if seconds is None else time.monotonic() + seconds
                 while True:
                     try:
                         msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
                         break
                     except OSError:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError(f"{name} is in use") from None
                         time.sleep(0.02)
             else:
                 import fcntl
@@ -1835,6 +1869,72 @@ class Store:
         found = _read_object(self.root / "closed.json").get("closed")
         return type(found) is float and _fresh(found, CLOSED_SECONDS)
 
+    # ---- new Claude sessions: one file for each link, until a week has passed
+
+    def _start(self, ref: str) -> Path:
+        return self.root / STARTS / f"{check_id(ref.lower())}.json"
+
+    def add_start(self, entry: dict) -> None:
+        """Written before send.json and before the link is opened."""
+        path = self._start(entry["ref"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.tidy_starts()
+        with self._only_one("line.lock"):
+            _write_json(path, entry)
+
+    def start(self, ref: object) -> dict | None:
+        """A start of the last week: {"ref", "sketch", "send", "name", "folder", "seen", "at"}, and
+        "used" once a session's first prompt carried it."""
+        if not isinstance(ref, str) or not ID.fullmatch(ref.lower()):
+            return None
+        entry = _read_object(self._start(ref))
+        if (entry.get("ref") != ref or type(entry.get("at")) is not float
+                or not _fresh(entry["at"], START_SECONDS) or type(entry.get("send")) is not int
+                or not ID.fullmatch(str(entry.get("sketch")))):
+            return None
+        return entry
+
+    def use_start(self, ref: str) -> dict | None:
+        """The start, if this is the first prompt to carry its reference: its send is then delivered."""
+        if not self._start(ref).is_file():
+            return None
+        with self._only_one("line.lock", PROMPT_LOCK_SECONDS):
+            entry = self.start(ref)
+            if not entry or "used" in entry or not (self.send_folder(entry) / "send.json").is_file():
+                return None
+            folder = self.send_folder(entry)
+            (folder / "delivered").touch()
+            self.mark_read(folder)
+            _write_json(self._start(ref), {**entry, "used": time.time()})
+        return entry
+
+    def drop_start(self, ref: str) -> None:
+        with contextlib.suppress(OSError):
+            self._start(ref).unlink()
+
+    def tidy_starts(self) -> None:
+        for path in (self.root / STARTS).glob("*.json"):
+            with contextlib.suppress(OSError):
+                if not _fresh(path.stat().st_mtime, START_SECONDS):
+                    path.unlink()
+
+    def clear_starts(self) -> None:
+        for path in (self.root / STARTS).glob("*.json"):
+            _retry(lambda: path.unlink(missing_ok=True))
+        with contextlib.suppress(OSError):
+            (self.root / STARTS).rmdir()
+
+    def projects(self) -> list[str]:
+        """The folders last used for a new session, newest first."""
+        found = _read_object(self.root / "projects.json").get("projects")
+        return [each for each in found if isinstance(each, str)][:MOST_PROJECTS] \
+            if isinstance(found, list) else []
+
+    def add_project(self, folder: str) -> None:
+        with self.lock:
+            others = [each for each in self.projects() if os.path.normcase(each) != os.path.normcase(folder)]
+            _write_json(self.root / "projects.json", {"projects": [folder, *others][:MOST_PROJECTS]})
+
     # ---- the line of sends for Claude sessions
     #
     # One file for each send that is not yet proven delivered. It is "waiting" or "taken", and every
@@ -1976,11 +2076,26 @@ class Store:
             found.append((entry, state))
         return found
 
-    def delivery(self, sketch_id: str, unattended: set[str] = frozenset()) -> dict[str, dict]:
+    @staticmethod
+    def paste_line(folder: Path) -> str:
+        """For any agent that can read files."""
+        return ("I drew on a sketch for you. Read this file and the pictures beside it, "
+                f"then do what it asks: {folder / 'brief.md'}")
+
+    def delivery(self, sketch_id: str, unattended: set[str] = frozenset(),
+                 connected: bool = False) -> dict[str, dict]:
         """How far each send of the sketch to a Claude session got, by send number: as _states,
-        or "delivered" or "cancelled"."""
+        or "delivered" or "cancelled". For a send to a new Claude session: "started"; else "starting"
+        while its first prompt would be recognized (it was made while connected, and `connected`
+        says that the program still is); else "opened", as nobody can know; else, with its start
+        gone, "lapsed"."""
         found = {}
         for number, folder, send in self.sends(sketch_id):
+            if send.get("start"):
+                entry = self.start(send["start"])
+                state = ("started" if (folder / "delivered").exists() else "lapsed" if not entry
+                         else "starting" if connected and entry.get("seen") else "opened")
+                found[str(number)] = {"state": state, "start": send["start"], "paste": self.paste_line(folder)}
             for state in ("delivered", "cancelled"):
                 if send.get("session") and (folder / state).exists():
                     found[str(number)] = {"state": state, "session": send["session"]}
@@ -2024,7 +2139,9 @@ class Store:
             for path, entry in self.line():
                 self._drop_from_line(path, entry)
 
-    def send(self, sketch_id: str, body: dict) -> dict:
+    def send(self, sketch_id: str, body: dict, start: dict | None = None) -> dict:
+        """`start`, {"folder", "name", "seen"}, is for a new Claude session, which only the window's bridge
+        asks for: nothing in `body` can."""
         target, listener = body.get("target"), body.get("listener")
         choice, notes, pages = body.get("choice"), body.get("notes"), body.get("pages")
         if target not in ("new", "this"):
@@ -2036,6 +2153,8 @@ class Store:
             check_id(session)
             if listener is not None or target != "this":
                 raise StoreError("A send to a Claude session names no listener, and its target is 'this'")
+        if start is not None and (session is not None or listener is not None):
+            raise StoreError("A send to a new Claude session names no session and no listener")
         if choice is not None and not isinstance(choice, str):
             raise StoreError("'choice' must be text or null")
         if not isinstance(notes, str):
@@ -2043,12 +2162,12 @@ class Store:
         if not isinstance(pages, list):
             raise StoreError("'pages' must be a list")
         try:
-            return self._send(sketch_id, target, listener, choice, notes, pages, session)
+            return self._send(sketch_id, target, listener, choice, notes, pages, session, start)
         except OSError as problem:
             raise StoreError(f"It could not be saved to be sent: {_why(problem)}", 507) from None
 
     def _send(self, sketch_id: str, target: str, listener: str | None, choice: str | None,
-              notes: str, pages: list, session: str | None) -> dict:
+              notes: str, pages: list, session: str | None, start: dict | None) -> dict:
         with self.lock:
             path = self.find(sketch_id)
             sketch, stamp, pictures = read_file(path)
@@ -2126,19 +2245,28 @@ class Store:
                       "notes": notes, "pages": listed, "sent": now()}
             if session:
                 record.update(session=session, ref=f"ASC-{secrets.token_hex(8)}")
+            if start:
+                record["start"] = f"ASC-{secrets.token_hex(8)}"
             if session:  # first: a crash between the two then loses nothing
                 self.queue(session, sketch_id, sketch["title"], record)
+            if start:
+                # First, so that no send exists of which the page says that it was not saved.
+                self.add_start({"ref": record["start"], "sketch": sketch_id, "send": number,
+                                "name": start["name"], "folder": start["folder"],
+                                "seen": bool(start.get("seen")), "at": time.time()})
+                # It is for the new session: not one for another AI to find unread.
+                self.mark_read(folder)
             _write_json(folder / "send.json", record)
         # A listener that was just killed still looks live, so only the read marker counts.
         # Waited for outside the lock.
         deadline = time.monotonic() + (READ_SECONDS if listener in live else 0)
         while not self.is_read(folder) and time.monotonic() < deadline:
             time.sleep(0.1)
-        return {"send": number, "delivered": self.is_read(folder), "queued": bool(session),
+        return {"send": number, "delivered": not start and self.is_read(folder), "queued": bool(session),
+                "start": record.get("start"),
                 "revision": sketch["revision"],
                 "answered_now": answered_now, "stamp": stamp, "at": _place(path),
-                "paste": f"I drew on a sketch for you. Read this file and the pictures beside it, "
-                         f"then do what it asks: {brief}"}
+                "paste": self.paste_line(folder)}
 
 
 def process_born(pid: object) -> float | None:
@@ -2211,7 +2339,11 @@ def _quoted(value: str) -> list[str]:
 def _pin_line(pin: dict) -> str:
     """One number, on one line. Its text comes after the number, so it can start no line."""
     at = f"({pin['x']}, {pin['y']})"
-    where = f"at {at}" if "x2" not in pin else f"points to ({pin['x2']}, {pin['y2']}), number at {at}"
+    if "shape" in pin:
+        left, top, right, bottom = pin["around"]
+        where = f"{PIN_SHAPES[pin['shape']]} around ({left}, {top}) to ({right}, {bottom}), number at {at}"
+    else:
+        where = f"at {at}" if "x2" not in pin else f"points to ({pin['x2']}, {pin['y2']}), number at {at}"
     text = _one_line(pin_text(pin.get("text", "")))
     if not text:
         return f"- {pin['number']}: (no text) {where}"

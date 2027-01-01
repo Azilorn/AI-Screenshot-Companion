@@ -314,7 +314,7 @@ begin
   if LoadStringFromFile(Folder + '\settings.json', Held) and (Pos('{#CliExe}', String(Held)) > 0) then
     SuppressibleMsgBox('{#AppName} cannot be started, so it cannot take its hooks out of Claude Code''s '
       + 'settings. They stay in ' + Folder + '\settings.json.' + #13#10#13#10 + 'To remove them, open that '
-      + 'file and, under "hooks", delete the entries of SessionStart, Stop and SessionEnd whose "command" '
+      + 'file and, under "hooks", delete the entries of SessionStart, Stop, SessionEnd and UserPromptSubmit whose "command" '
       + 'ends in {#CliExe}. Or install {#AppName} again and uninstall it.', mbInformation, MB_OK, IDOK);
 end;
 

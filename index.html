@@ -55,7 +55,7 @@
       <hr>
       <button class="tool" data-tool="text" title="Text (T)" aria-label="Text (T)">
         <svg viewBox="0 0 24 24"><path d="M5 7V5h14v2M12 5v14M9 19h6"/></svg></button>
-      <button class="tool" data-tool="pin" title="Numbered pin (N): click, or drag to point at something" aria-label="Numbered pin (N): click, or drag to point at something">
+      <button class="tool" data-tool="pin" title="Numbered pin (N): click, or drag to point at something. Shift or Ctrl and click: a box or a circle, in three clicks" aria-label="Numbered pin (N): click, or drag to point at something. Shift or Ctrl and click: a box or a circle, in three clicks">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M10.5 10L12.5 8.5V16"/></svg></button>
     </nav>
 
@@ -113,12 +113,13 @@
           <button id="empty-blank">Blank page</button>
         </div>
         <div id="toast" role="status" aria-live="polite" hidden></div>
+        <div id="shape-hint" role="status" aria-live="polite" hidden></div>
       </div>
       <div id="statusbar">
         <span id="status-pointer" title="Pointer position"></span>
         <span id="status-selection"></span>
         <span id="status-page"></span>
-        <span class="grow"></span>
+        <span id="status-hint" class="grow"></span>
         <label title="Interface size (Ctrl+plus, Ctrl+minus, Ctrl+0)">Interface <select id="ui-size"></select></label>
         <label>Zoom <input id="zoom" type="range" min="0" max="100" aria-label="Zoom"><output id="zoom-value"></output></label>
       </div>
@@ -145,12 +146,23 @@
         <textarea id="notes" rows="3" placeholder="What should your AI know?"></textarea>
         <label for="send-to">Send to</label>
         <select id="send-to"></select>
+        <div id="start-part" hidden>
+          <label for="project">Project</label>
+          <div id="project-row">
+            <select id="project"></select>
+            <button id="btn-browse" type="button">Browse...</button>
+          </div>
+          <label for="session-name">Name (optional)</label>
+          <input type="text" id="session-name" maxlength="100" autocomplete="off">
+          <div id="name-info" class="hint"></div>
+        </div>
         <div id="send-info" role="status" aria-live="polite"></div>
         <button id="btn-claude" hidden>Connect to Claude</button>
         <p class="hint">What you send goes to the AI you use.</p>
         <button id="btn-send" class="primary">Send this one</button>
         <button id="btn-send-ticked" class="primary">Send ticked (0)</button>
         <div id="send-result" role="status" aria-live="polite"></div>
+        <button id="btn-open-again" type="button" hidden>Open again</button>
         <div id="line-part" hidden>
           <h3 id="line-title">Waiting to be delivered</h3>
           <ul id="line" aria-labelledby="line-title"></ul>
@@ -227,6 +239,7 @@
     <div id="claude-error" class="error" role="alert"></div>
     <div class="actions">
       <span class="grow"></span>
+      <button id="btn-claude-remove" hidden>Disconnect</button>
       <button id="btn-claude-cancel">Cancel</button>
       <button id="btn-claude-do" class="primary">Connect</button>
     </div>

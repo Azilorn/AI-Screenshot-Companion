@@ -17,7 +17,7 @@ Say this in your own words before downloading:
 - It installs for their user only, without administrator rights, and comes with no warranty.
 - It can capture windows and screens, only when they press Capture.
 - Pictures and notes they send will be read by you, so your provider's terms and privacy policy apply.
-- If they connect it to Claude Code (step 7), their Claude settings file gets hooks, and each open session runs a small waiting process.
+- If they connect it to Claude Code (step 7), their Claude settings file gets hooks, and each open session runs a small waiting process. One hook runs before each prompt: it only looks for the program's own reference, and stores nothing of prompts.
 
 ## 3. Download and check it (Ask)
 In PowerShell:
@@ -70,6 +70,8 @@ Do not replace a different skill with the same name without asking. The person m
 
 ## 7. Claude Code: connect (optional, the person does it)
 In the program's window, under "Send to", they can press **Connect to Claude**. It shows the addition to `~/.claude/settings.json` (or `settings.json` in `CLAUDE_CONFIG_DIR`) and changes it only when they press **Connect**. It needs Claude Code 2.1.139 or later. Open sessions then appear in "Send to" and receive sends without running `wait`. Each runs one small waiting process.
+
+Where the Claude desktop app is installed, "Send to" also has **New Claude session**: it opens the app with the chosen folder and a message filled in, and the person presses Enter once there. That needs no connection; naming the session does. If they connected with version 2.1, the button reads **Update Claude connection**.
 
 Tell them about the button; do not add the hooks yourself. Other AI tools cannot be connected this way: they use `wait` or the line to paste.
 

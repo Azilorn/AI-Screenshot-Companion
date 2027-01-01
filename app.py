@@ -6,6 +6,7 @@ Built by build.py. Run unbuilt with the build's Python:
 
 import argparse
 import base64
+import contextlib
 import ctypes
 import json
 import os
@@ -184,7 +185,8 @@ class Window:
             self.window.expose(self.capture_list, self.capture_take, self.open_sketch, self.save_copy,
                                self.claude_state, self.claude_connect, self.claude_disconnect,
                                self.claude_poll, self.claude_send, self.claude_cancel,
-                               self.claude_send_again)
+                               self.claude_send_again, self.claude_start, self.claude_open,
+                               self.claude_browse)
 
     # ---- the page's bridge, each on a thread of its own
 
@@ -260,16 +262,20 @@ class Window:
 
     # Sessions are listed and sent to only here, never by a route: the message a session gets says
     # that the person pressed Send.
-    def claude_poll(self, token: str, sketch_id: str | None) -> dict:
-        """The open sessions, how far the sketch's sends got, every send still in the line, and which
-        sessions took another's place at a /clear."""
+    def claude_poll(self, token: str, sketch_id: str | None, project: str | None = None) -> dict:
+        """The open sessions, how far the sketch's sends got, every send still in the line, which
+        sessions took another's place at a /clear, and where a new session can be started.
+        `project` is the folder chosen for one."""
         def polled() -> dict:
             self.sketches.settle()
             sessions = claude.open_sessions(self.sketches)
             idle = claude.unattended(sessions)
             return {"sessions": sessions,
-                    "sends": self.sketches.delivery(store.check_id(sketch_id), idle) if sketch_id else {},
-                    "line": self.sketches.waiting_sends(idle), "moved": self.sketches.moved_sessions()}
+                    "sends": self.sketches.delivery(store.check_id(sketch_id), idle, claude.connected())
+                    if sketch_id else {},
+                    "line": self.sketches.waiting_sends(idle), "moved": self.sketches.moved_sessions(),
+                    "start": {"offered": claude.link_program(),
+                              "projects": claude.projects(self.sketches, project)}}
 
         return self.answer(token, polled)
 
@@ -282,6 +288,55 @@ class Window:
             return self.sketches.send(store.check_id(sketch_id), body)
 
         return self.answer(token, sent)
+
+    # A link is opened only from here, by the person's Send or Open again.
+    def claude_start(self, token: str, sketch_id: str, body: dict) -> dict:
+        """Saves the send and opens the link of a new session in `body["folder"]`, to be named
+        `body["name"]`. Where the link cannot be opened, the send is saved all the same."""
+        def started() -> dict:
+            if not isinstance(body, dict):
+                raise store.StoreError("Nothing to send")
+            if not claude.link_program():
+                raise store.StoreError("No program on this computer opens claude: links", 409)
+            folder = str(claude.project_folder(body.get("folder")))
+            name = store.session_name(body.get("name", ""))
+            request = {key: body.get(key) for key in ("choice", "notes", "pages")}
+            # "this": the session that reads the brief is the new one, and starts no other.
+            answer = self.sketches.send(store.check_id(sketch_id), {**request, "target": "this"},
+                                        start={"folder": folder, "name": name, "seen": claude.connected()})
+            # The send is saved: nothing from here on may make the page say that it was not.
+            with contextlib.suppress(OSError, store.StoreError):
+                self.sketches.add_project(folder)
+            try:
+                claude.open_start(self.sketches, answer["start"])
+            except (OSError, ValueError, store.StoreError) as problem:
+                answer["problem"] = str(problem)
+            answer["state"] = "opened"
+            with contextlib.suppress(OSError, store.StoreError):
+                sends = self.sketches.delivery(sketch_id, connected=claude.connected())
+                answer["state"] = sends[str(answer["send"])]["state"]
+            return answer
+
+        return self.answer(token, started)
+
+    def claude_open(self, token: str, ref: str) -> dict:
+        def opened() -> dict:
+            claude.open_start(self.sketches, ref)
+            return {}
+
+        return self.answer(token, opened)
+
+    def claude_browse(self, token: str) -> dict:
+        """The folder window of Windows. {"folder"} for the chosen one, or {}."""
+        def chosen() -> dict:
+            import webview
+
+            found = self.window.create_file_dialog(webview.FileDialog.FOLDER)
+            if not found:
+                return {}
+            return {"folder": str(claude.project_folder(found if isinstance(found, str) else found[0]))}
+
+        return self.answer(token, chosen)
 
     def claude_cancel(self, token: str, sketch_id: str, number: int) -> dict:
         def cancelled() -> dict:

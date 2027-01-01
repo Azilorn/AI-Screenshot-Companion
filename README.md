@@ -11,8 +11,9 @@ It is a Windows desktop program. It captures **any program on your screen**, and
 ## What it does
 
 - **Capture any program.** Pick an open window, take a whole screen, or freeze the screen and drag around an area. A short delay gives you time to open a menu.
-- **Numbered pins with arrows.** Click for a number, or drag to point a dotted arrow at the exact spot, and type what you mean by it. Your AI gets each number's text and the pixel it points to.
+- **Numbered pins with arrows.** Click for a number, or drag to point a dotted arrow at the exact spot, and type what you mean by it. Hold **Shift** to end in a box, or **Ctrl** to end in a circle, around the part you mean, in three clicks: the number, then the box's first corner or the circle's center, then its size. Then type the text, and move or resize it by its handles. Your AI gets each number's text and the pixel it points to, or the area it surrounds.
 - **Send to an open Claude Code session**, as often as you like, and see that it was delivered.
+- **Start a new Claude session from Send**, in the project you pick and with the name you type. You press Enter once in the Claude app.
 - **Several screenshots at once.** A strip along the top shows every screenshot with your drawing on it. Each has its own note. Send one, or all the ticked ones together.
 - **Drawing tools.** Pen, highlighter, eraser, paint bucket, lines, arrows, boxes, ellipses and text, with a full color picker.
 - **Layers.** Add, hide, lock, reorder and fade them. The screenshot sits on its own locked layer.
@@ -61,7 +62,7 @@ Read https://raw.githubusercontent.com/Azilorn/AI-Screenshot-Companion/main/AI-S
 Sending reaches your AI when it is waiting for you, which the skill sets up. If nothing is waiting, your work is saved and you get a line to paste into any AI chat that can read files on your PC. **Copy** works for chats that only take pasted pictures.
 
 ### With Claude Code
-Press **Connect to Claude** under "Send to". It shows what it adds to your Claude settings (`~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR`) and changes the file only after you press **Connect**. It adds hooks. The whole file is written again with its other contents kept, and the first time a copy stays beside it (`settings.json.before-ai-screenshot-companion`). The copy holds whatever your file held, keys and tokens included, so treat it the same way, or delete it. It needs Claude Code 2.1.139 or later.
+Press **Connect to Claude** under "Send to". It shows what it adds to your Claude settings (`~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR`) and changes the file only after you press **Connect**. It adds hooks, one of which runs before each prompt: it only looks for the program's own reference, and stores nothing of your prompts. The whole file is written again with its other contents kept, and the first time a copy stays beside it (`settings.json.before-ai-screenshot-companion`). The copy holds whatever your file held, keys and tokens included, so treat it the same way, or delete it. It needs Claude Code 2.1.139 or later.
 
 - Your open sessions then appear in "Send to". One that has not joined yet joins after its next reply.
 - **Each open session runs one small waiting process** from this program, until the session ends. `claude -p` and SDK runs get none.
@@ -69,13 +70,15 @@ Press **Connect to Claude** under "Send to". It shows what it adds to your Claud
 - **Waiting in Claude** means that Claude is keeping it: type anything in that session and it will read it.
 - Every send still waiting has a **Cancel**. After a day it is no longer sent by itself: press **Send again** or **Cancel**.
 - Sessions are listed and sent to only in the program's window, not when the page is open in a web browser.
-- **Disconnect from Claude**, in the same place, takes the hooks out again and clears what is waiting. So does uninstalling. If the installed program is broken and cannot do it, open your Claude settings and, under `hooks`, delete the entries of `SessionStart`, `Stop` and `SessionEnd` whose `command` ends in `ai-screenshot-companion-cli.exe`.
+- **New Claude session** (where the Claude desktop app is installed): choose a project folder, type a name if you like, and press Send. The Claude app opens with the folder and a short message filled in. **Press Enter** there to start it: the app never sends that by itself. The page then shows Started. This works without connecting; the name and Started need it.
+- Connected by version 2.1? Press **Update Claude connection** for names. Sending goes on working until you do.
+- **Disconnect from Claude**, in the same place, takes the hooks out again and clears what is waiting. So does uninstalling. If the installed program is broken and cannot do it, open your Claude settings and, under `hooks`, delete the entries of `SessionStart`, `Stop`, `SessionEnd` and `UserPromptSubmit` whose `command` ends in `ai-screenshot-companion-cli.exe`.
 
 Some programs block screen capture, such as video players with protected films. AI-Screenshot-Companion then says so and adds nothing. A game or chat overlay that covers the whole screen can also stop a window from being captured: use Screen or Area, or close the overlay.
 
 ## Update
 
-Run the newer installer. It saves and closes the program first, and keeps your sketches. Connected Claude sessions join again at their next reply. If you go back to version 2.0, disconnect first: it cannot use the hooks or take them out.
+Run the newer installer. It saves and closes the program first, and keeps your sketches. Connected Claude sessions join again at their next reply. Before going back to an older version, disconnect first: older versions do not take all the hooks out, and with 2.0 each prompt in Claude gets a line `2.0.0` added to it.
 
 **From version 1:** each sketch becomes a `.sketch` file the first time 2.0 starts. The originals are kept in `Documents\AI-Screenshot-Companion Files\Old format`. Delete that folder yourself once you are happy. The project screens feature of version 1 is gone: use **Capture**, or let your AI add picture files.
 

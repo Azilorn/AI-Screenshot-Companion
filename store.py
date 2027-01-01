@@ -79,6 +79,7 @@ MOVED_SECONDS = 30 * 24 * 3600  # how long the choice of a cleared session is st
 START_SECONDS = 7 * 24 * 3600  # how long a new session's start is kept for its first prompt
 PROMPT_LOCK_SECONDS = 1.0  # the prompt hook holds up the person's prompt, so it waits no longer
 MOST_NAME = 100  # characters of a session's name
+ASK_SECONDS = 15  # a session that starts by itself and has not: Claude may be asking something
 MOST_PROJECTS = 10  # folders used for a new session that are remembered
 MOST_ROW = 64 * 1024 * 1024  # of a transcript
 # In the row Claude writes when it keeps a wake for the person's next prompt.
@@ -1884,7 +1885,9 @@ class Store:
 
     def start(self, ref: object) -> dict | None:
         """A start of the last week: {"ref", "sketch", "send", "name", "folder", "seen", "at"}, and
-        "used" once a session's first prompt carried it."""
+        "used" once a session's first prompt carried it, with that "session". One that starts by
+        itself also has "auto", "remote", "launched", and "pid" and "born" of its process, or
+        "failed"."""
         if not isinstance(ref, str) or not ID.fullmatch(ref.lower()):
             return None
         entry = _read_object(self._start(ref))
@@ -1894,7 +1897,26 @@ class Store:
             return None
         return entry
 
-    def use_start(self, ref: str) -> dict | None:
+    @contextlib.contextmanager
+    def held_start(self, ref: object):
+        """The start or None, with the lock held, for a change that must not be made twice."""
+        with self._only_one("line.lock"):
+            yield self.start(ref)
+
+    def save_start(self, entry: dict) -> None:
+        """Only while held_start holds the lock."""
+        _write_json(self._start(entry["ref"]), entry)
+
+    def unjoined_start(self, connected: bool) -> bool:
+        """Whether the session that was started last, by itself, may still join: it runs and its
+        first prompt has not been seen, which only a connection can see."""
+        entries = [self.start(_read_object(path).get("ref")) for path in (self.root / STARTS).glob("*.json")]
+        last = max((entry for entry in entries if entry and entry.get("auto")
+                    and type(entry.get("launched")) is float), key=lambda entry: entry["launched"], default=None)
+        return bool(last and "used" not in last and connected and last.get("seen")
+                    and _launch(last, True) in ("launching", "asking"))
+
+    def use_start(self, ref: str, session_id: object = None) -> dict | None:
         """The start, if this is the first prompt to carry its reference: its send is then delivered."""
         if not self._start(ref).is_file():
             return None
@@ -1905,7 +1927,8 @@ class Store:
             folder = self.send_folder(entry)
             (folder / "delivered").touch()
             self.mark_read(folder)
-            _write_json(self._start(ref), {**entry, "used": time.time()})
+            session = {"session": session_id} if isinstance(session_id, str) and ID.fullmatch(session_id) else {}
+            _write_json(self._start(ref), {**entry, **session, "used": time.time()})
         return entry
 
     def drop_start(self, ref: str) -> None:
@@ -2085,17 +2108,26 @@ class Store:
     def delivery(self, sketch_id: str, unattended: set[str] = frozenset(),
                  connected: bool = False) -> dict[str, dict]:
         """How far each send of the sketch to a Claude session got, by send number: as _states,
-        or "delivered" or "cancelled". For a send to a new Claude session: "started"; else "starting"
-        while its first prompt would be recognized (it was made while connected, and `connected`
-        says that the program still is); else "opened", as nobody can know; else, with its start
-        gone, "lapsed"."""
+        or "delivered" or "cancelled". For a send to a new Claude session: "started", with its
+        "session"; with its start gone, "lapsed"; and else, for one that starts by itself, as
+        _launch, and for one by link "starting" while its first prompt would be recognized (it was
+        made while connected, and `connected` says that the program still is), else "opened"."""
         found = {}
         for number, folder, send in self.sends(sketch_id):
             if send.get("start"):
                 entry = self.start(send["start"])
+                known = connected and entry and entry.get("seen")
                 state = ("started" if (folder / "delivered").exists() else "lapsed" if not entry
-                         else "starting" if connected and entry.get("seen") else "opened")
+                         else _launch(entry, known) if entry.get("auto")
+                         else "starting" if known else "opened")
                 found[str(number)] = {"state": state, "start": send["start"], "paste": self.paste_line(folder)}
+                if state == "started" and entry:
+                    if entry.get("session"):
+                        found[str(number)]["session"] = entry["session"]
+                    if entry.get("auto") and runs(entry):  # it may stand at a question in its window
+                        found[str(number)]["window"] = True
+                if state == "ended" and (entry.get("failed") or "launched" not in entry):
+                    found[str(number)]["failed"] = True  # no second session can come of trying again
             for state in ("delivered", "cancelled"):
                 if send.get("session") and (folder / state).exists():
                     found[str(number)] = {"state": state, "session": send["session"]}
@@ -2140,7 +2172,7 @@ class Store:
                 self._drop_from_line(path, entry)
 
     def send(self, sketch_id: str, body: dict, start: dict | None = None) -> dict:
-        """`start`, {"folder", "name", "seen"}, is for a new Claude session, which only the window's bridge
+        """`start`, {"folder", "name", "seen"} and for one that starts by itself "auto" and "remote", is for a new Claude session, which only the window's bridge
         asks for: nothing in `body` can."""
         target, listener = body.get("target"), body.get("listener")
         choice, notes, pages = body.get("choice"), body.get("notes"), body.get("pages")
@@ -2253,7 +2285,8 @@ class Store:
                 # First, so that no send exists of which the page says that it was not saved.
                 self.add_start({"ref": record["start"], "sketch": sketch_id, "send": number,
                                 "name": start["name"], "folder": start["folder"],
-                                "seen": bool(start.get("seen")), "at": time.time()})
+                                "seen": bool(start.get("seen")), "at": time.time(),
+                                **({"auto": True, "remote": bool(start.get("remote"))} if start.get("auto") else {})})
                 # It is for the new session: not one for another AI to find unread.
                 self.mark_read(folder)
             _write_json(folder / "send.json", record)
@@ -2267,6 +2300,30 @@ class Store:
                 "revision": sketch["revision"],
                 "answered_now": answered_now, "stamp": stamp, "at": _place(path),
                 "paste": self.paste_line(folder)}
+
+
+def runs(entry: dict) -> bool:
+    """Whether the process that a start was made with still runs."""
+    born = entry.get("born")
+    return born is not None and process_born(entry.get("pid")) == born
+
+
+def _launch(entry: dict, known: bool) -> str:
+    """How a session that starts by itself is doing, while its first prompt has not been seen.
+    "launching", and "asking" after a while; "ended" before it started; where the program cannot
+    know whether it started (`known`), "window" and "closed"."""
+    if runs(entry):
+        if not known:
+            return "window"
+        since = entry.get("launched")
+        return "launching" if type(since) is float and _fresh(since, ASK_SECONDS) else "asking"
+    if entry.get("failed") or "launched" not in entry:  # known not to have been started
+        return "ended"
+    if entry.get("born") is None:
+        # Between saying that it starts and saying what was started, or stopped there.
+        since = entry.get("launched")
+        return "launching" if type(since) is float and _fresh(since, ASK_SECONDS) else "closed"
+    return "ended" if known else "closed"
 
 
 def process_born(pid: object) -> float | None:

@@ -13,7 +13,7 @@ It is a Windows desktop program. It captures **any program on your screen**, and
 - **Capture any program.** Pick an open window, take a whole screen, or freeze the screen and drag around an area. A short delay gives you time to open a menu.
 - **Numbered pins with arrows.** Click for a number, or drag to point a dotted arrow at the exact spot, and type what you mean by it. Hold **Shift** to end in a box, or **Ctrl** to end in a circle, around the part you mean, in three clicks: the number, then the box's first corner or the circle's center, then its size. Then type the text, and move or resize it by its handles. Your AI gets each number's text and the pixel it points to, or the area it surrounds.
 - **Send to an open Claude Code session**, as often as you like, and see that it was delivered.
-- **Start a new Claude session from Send**, in the project you pick and with the name you type. You press Enter once in the Claude app.
+- **Start a new Claude session from Send**, in the project you pick and with the name you type. With Claude Code for the terminal it starts by itself.
 - **Several screenshots at once.** A strip along the top shows every screenshot with your drawing on it. Each has its own note. Send one, or all the ticked ones together.
 - **Drawing tools.** Pen, highlighter, eraser, paint bucket, lines, arrows, boxes, ellipses and text, with a full color picker.
 - **Layers.** Add, hide, lock, reorder and fade them. The screenshot sits on its own locked layer.
@@ -61,6 +61,18 @@ Read https://raw.githubusercontent.com/Azilorn/AI-Screenshot-Companion/main/AI-S
 
 Sending reaches your AI when it is waiting for you, which the skill sets up. If nothing is waiting, your work is saved and you get a line to paste into any AI chat that can read files on your PC. **Copy** works for chats that only take pasted pictures.
 
+### A new Claude session
+Choose **New Claude session** under "Send to", pick a project folder, type a name if you like, and press Send.
+
+- **Start automatically** (ticked where Claude Code for the terminal is found): the session starts by itself in a terminal window of its own, minimized. Nothing to press. **The window must stay open**: closing it ends the session. Until you have connected (below), every send starts another session.
+- **Show it in the Claude app** (ticked at first): turns on Claude's [Remote Control](https://code.claude.com/docs/en/remote-control.md) for that session, so that you can see and steer it in the Claude app and from your other devices; Anthropic stores its conversation. Remote Control needs a claude.ai subscription.
+- If Claude has a question first, such as whether to trust a folder that is new to it, or to sign in, the page says after 15 seconds that it is taking longer than usual and has **Show window**, which also stays while the session runs, for its permission questions. The program never answers for you.
+- **Unticked**, or without Claude Code for the terminal: the Claude desktop app opens with the folder and a message filled in, and you **press Enter** there.
+
+The page shows Started, and "Send to" changes to the new session while it is open, once you have connected (below). Starting works without that.
+
+**To get Claude Code for the terminal**, run in PowerShell `irm https://claude.ai/install.ps1 | iex`, then `claude auth login`. The program finds it in `~\.local\bin`, also when that is not on your PATH.
+
 ### With Claude Code
 Press **Connect to Claude** under "Send to". It shows what it adds to your Claude settings (`~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR`) and changes the file only after you press **Connect**. It adds hooks, one of which runs before each prompt: it only looks for the program's own reference, and stores nothing of your prompts. The whole file is written again with its other contents kept, and the first time a copy stays beside it (`settings.json.before-ai-screenshot-companion`). The copy holds whatever your file held, keys and tokens included, so treat it the same way, or delete it. It needs Claude Code 2.1.139 or later.
 
@@ -70,7 +82,6 @@ Press **Connect to Claude** under "Send to". It shows what it adds to your Claud
 - **Waiting in Claude** means that Claude is keeping it: type anything in that session and it will read it.
 - Every send still waiting has a **Cancel**. After a day it is no longer sent by itself: press **Send again** or **Cancel**.
 - Sessions are listed and sent to only in the program's window, not when the page is open in a web browser.
-- **New Claude session** (where the Claude desktop app is installed): choose a project folder, type a name if you like, and press Send. The Claude app opens with the folder and a short message filled in. **Press Enter** there to start it: the app never sends that by itself. The page then shows Started. This works without connecting; the name and Started need it.
 - Connected by version 2.1? Press **Update Claude connection** for names. Sending goes on working until you do.
 - **Disconnect from Claude**, in the same place, takes the hooks out again and clears what is waiting. So does uninstalling. If the installed program is broken and cannot do it, open your Claude settings and, under `hooks`, delete the entries of `SessionStart`, `Stop`, `SessionEnd` and `UserPromptSubmit` whose `command` ends in `ai-screenshot-companion-cli.exe`.
 
@@ -95,6 +106,7 @@ Open Windows **Settings > Apps > Installed apps**, find **AI-Screenshot-Companio
 - **AI-generated.** An AI agent wrote the code, installer, tests and documentation. It has automated tests and AI reviews, but no independent human code review or security audit. Read the source if that matters to you.
 - **No warranty.** It is provided as is, under the [MIT licence](LICENSE). You use it at your own risk. Keep backups of anything you cannot lose.
 - **Unsigned installer.** Windows cannot confirm who published it. Download it only from this repo's releases.
+- **Show it in the Claude app** turns on Claude's Remote Control. While it is connected, Anthropic stores the session's transcript (your messages, Claude's replies and what its tools did) so that other devices stay in step, and you can steer the session from them. Untick it if you do not want that; [what it sends](https://code.claude.com/docs/en/remote-control.md#connection-and-security) is Anthropic's to say.
 - **What you send goes to your AI.** The program has no account, tracking or upload of its own, and its local server only accepts connections from your PC, so other programs on your PC can use it too. When you press Send, your AI agent reads the pictures and notes, and its provider's terms and privacy policy apply. Do not send passwords, personal details or confidential work unless you are allowed to.
 - **Captures can show more than you meant,** such as a notification or a name in a window title. Look at each picture before you send it.
 - **Sketch files from other people** can hold text that your AI will read. Open only files you trust, and check the notes before you send them on.

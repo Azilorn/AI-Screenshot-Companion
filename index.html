@@ -155,6 +155,13 @@
           <label for="session-name">Name (optional)</label>
           <input type="text" id="session-name" maxlength="100" autocomplete="off">
           <div id="name-info" class="hint"></div>
+          <label class="check"><input type="checkbox" id="start-auto" aria-describedby="auto-info"> Start automatically</label>
+          <div id="auto-info" class="hint"></div>
+          <div id="auto-part" hidden>
+            <div class="hint">The session ends when its window is closed.</div>
+            <label class="check"><input type="checkbox" id="start-remote" aria-describedby="remote-info"> Show it in the Claude app</label>
+            <div id="remote-info" class="hint">Turns on Claude's Remote Control: you can see and steer that session from your other devices, and Anthropic stores its conversation.</div>
+          </div>
         </div>
         <div id="send-info" role="status" aria-live="polite"></div>
         <button id="btn-claude" hidden>Connect to Claude</button>
@@ -162,6 +169,8 @@
         <button id="btn-send" class="primary">Send this one</button>
         <button id="btn-send-ticked" class="primary">Send ticked (0)</button>
         <div id="send-result" role="status" aria-live="polite"></div>
+        <button id="btn-show-window" type="button" hidden>Show window</button>
+        <button id="btn-try-again" type="button" hidden>Try again</button>
         <button id="btn-open-again" type="button" hidden>Open again</button>
         <div id="line-part" hidden>
           <h3 id="line-title">Waiting to be delivered</h3>

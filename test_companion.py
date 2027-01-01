@@ -54,6 +54,26 @@ def never_open(*args, **kwargs):
 os.startfile = never_open  # what claude.open_link comes to, should a test not stand in for it
 
 
+class SessionStarted(BaseException):
+    """A test reached a real Claude Code, which would start a session on the person's account. Not
+    an Exception, so that nothing on the way catches it."""
+
+
+def never_claude(self, args, *rest, **options):
+    """Every program the tests start goes through here. A `claude` runs only from the temporary
+    folder, where the stand-in is."""
+    program = Path(args if isinstance(args, (str, os.PathLike)) else args[0])
+    if program.stem.lower() == "claude" and not program.is_relative_to(Path(tempfile.gettempdir()).resolve()) \
+            and not program.is_relative_to(tempfile.gettempdir()):
+        raise SessionStarted(str(program))
+    real_popen(self, args, *rest, **options)
+
+
+real_popen, subprocess.Popen.__init__ = subprocess.Popen.__init__, never_claude
+# The two places of claude.py that tests stand in for, as they really are.
+real_spawn, real_claude_program = claude.spawn, claude.claude_program
+
+
 def send_body(image: str, listener: str | None = None) -> dict:
     return {"target": "this" if listener else "new", "listener": listener, "choice": "Left",
             "notes": "Move it up \u2191", "pages": [
@@ -74,9 +94,16 @@ class Base(unittest.TestCase):
         self.addCleanup(environment.stop)
         self.sketches = store.Store()
         self.sketches.root.mkdir()
-        # The links a test would have opened, and a computer that has a program for them.
-        self.opened = []
-        for name, stand_in in (("open_link", self.opened.append), ("link_program", lambda: True)):
+        # The links a test would have opened and the sessions it would have started, and a computer
+        # that has a program for the links and no Claude Code for the terminal.
+        self.opened, self.spawned = [], []
+
+        def spawn(command: list[str], folder: Path, environment: dict) -> int:
+            self.spawned.append((command, folder, environment))
+            return os.getpid()  # a process that runs
+
+        for name, stand_in in (("open_link", self.opened.append), ("link_program", lambda: True),
+                               ("spawn", spawn), ("claude_program", lambda project=None: None)):
             patch = unittest.mock.patch.object(claude, name, stand_in)
             patch.start()
             self.addCleanup(patch.stop)
@@ -574,7 +601,7 @@ class CaptureTest(Base):
         window = app.Window.__new__(app.Window)
         window.url, window.sketches, window.token = "http://localhost:1/", self.sketches, "t"
         window.window = unittest.mock.Mock(get_current_url=lambda: url)
-        window.capturing = threading.Lock()
+        window.capturing, window.starting = threading.Lock(), threading.Lock()
         window.shown = []
         window.show = window.shown.append
         return window
@@ -3350,6 +3377,463 @@ class DowngradeTest(Base):
     def test_no_arguments_is_not_exit_2(self) -> None:
         done = self.run_cli(store.SOURCE)
         self.assertEqual((done.returncode, done.stdout), (0, b""))
+
+class AutoStartTest(StartBase):
+    """A new session that starts by itself. Nothing is started: claude.spawn stands in."""
+
+    PROGRAM = Path("C:/tools/claude.exe")
+
+    def setUp(self) -> None:
+        super().setUp()
+        for name, stand_in in (("claude_program", lambda project=None: self.PROGRAM),
+                               ("person_environment", lambda: {"Path": "C:\\p"})):
+            patch = unittest.mock.patch.object(claude, name, stand_in)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def auto(self, name: str = "My session", remote: bool = True) -> dict:
+        return self.start(name, auto=True, remote=remote)
+
+    def read(self, ref: str) -> dict:
+        return json.loads(self.entry(ref).read_text())
+
+    def test_what_is_started(self) -> None:
+        answer = self.auto("  Fix\tbars  ")
+        command, folder, environment = self.spawned[0]
+        _, sent, _ = self.sketches.sends(self.sketch_id)[-1]
+        message = claude.start_text(sent / "brief.md", answer["start"])
+        self.assertEqual(command, [str(self.PROGRAM), "--name", "Fix bars", "--remote-control", "Fix bars", message])
+        self.assertEqual((folder, environment, self.opened), (self.project, {"Path": "C:\\p"}, []))
+        entry = self.read(answer["start"])
+        self.assertEqual((entry["auto"], entry["remote"], entry["pid"], entry["born"]),
+                         (True, True, os.getpid(), store.process_born(os.getpid())))
+        self.assertNotIn("Move it up", message)
+        self.auto("N", remote=False)
+        self.assertEqual(self.spawned[-1][0][1:-1], ["--name", "N"])
+        self.auto("", remote=False)
+        self.assertEqual(self.spawned[-1][0][1:-1], [])
+        # Without a name, Remote Control gets one, or it would take the message for its name.
+        self.auto("")
+        self.assertEqual(self.spawned[-1][0][1:-1], ["--remote-control", "Pro j\u00e9ct & #1 100%"])
+        for given, kept in (("--dangerously-skip-permissions", "dangerously-skip-permissions"), (" - -x", "x"),
+                            ("---", "")):
+            answer = self.auto(given, remote=False)
+            self.assertEqual(self.spawned[-1][0][1:-1], ["--name", kept] if kept else [])
+            self.assertEqual(self.read(answer["start"])["name"], kept)
+        self.assertEqual(claude._short_name(Path("C:/-/-rf " + "x" * 60))[:3], "rf ")
+        self.assertLessEqual(len(claude._short_name(Path("C:/" + "x" * 90))), 40)
+        self.assertEqual(claude._short_name(Path("C:/---")), "New session")
+
+    def test_what_is_said_of_it(self) -> None:
+        answer = self.auto()  # not connected: only that the window opened is known
+        self.assertEqual((answer["auto"], answer["state"], self.state()), (True, "window", "window"))
+        self.change(answer["start"], born=1.0)
+        self.assertEqual(self.state(), "closed")
+        self.connect()
+        answer = self.auto()
+        self.assertEqual((answer["state"], self.state(2)), ("launching", "launching"))
+        self.change(answer["start"], launched=time.time() - store.ASK_SECONDS - 1)
+        self.assertEqual(self.state(2), "asking")
+        self.change(answer["start"], born=1.0)  # the process has gone
+        self.assertEqual(self.state(2), "ended")
+        self.assertNotIn("failed", self.window.claude_poll("t", self.sketch_id)["sends"]["2"])  # it did run
+        self.assertEqual(len(self.spawned), 2)  # nothing is started again by itself
+        self.assertIn("brief.md", self.window.claude_poll("t", self.sketch_id)["sends"]["2"]["paste"])
+        self.change(answer["start"], at=time.time() - store.START_SECONDS - 5)
+        self.assertEqual(self.state(2), "lapsed")
+
+    def test_started_and_followed_by_its_reference(self) -> None:
+        self.connect()
+        first, second = self.auto("Same name"), self.auto("Same name")
+        session = SessionBase.SESSION
+        self.assertIsNone(self.window.claude_poll("t", None, None, second["start"])["followed"])
+        self.assertTrue(self.sketches.use_start(second["start"], session))
+        found = self.window.claude_poll("t", self.sketch_id, None, second["start"])
+        self.assertEqual((found["followed"], found["sends"]["2"]["state"], found["sends"]["2"]["session"]),
+                         (session, "started", session))
+        self.assertEqual(found["sends"]["1"]["state"], "launching")  # the same name and folder
+        for other in (first["start"], "ASC-0000000000000000", "../x", None, 5):
+            self.assertIsNone(self.window.claude_poll("t", None, None, other)["followed"])
+        self.assertIn("has been used", self.window.claude_run("t", second["start"])["error"])
+
+    def test_a_start_that_fails(self) -> None:
+        with unittest.mock.patch.object(claude, "spawn", side_effect=OSError(5, "blocked")):
+            answer = self.auto()
+        self.assertIn("could not be started (blocked)", answer["problem"])
+        self.assertEqual((answer["state"], self.state(), self.read(answer["start"])["failed"]), ("ended", "ended", True))
+        self.assertIn("brief.md", answer["paste"])
+        self.assertIs(self.window.claude_poll("t", self.sketch_id)["sends"]["1"]["failed"], True)
+        self.assertEqual(self.window.claude_run("t", answer["start"]), {})  # Try again
+        self.assertEqual((self.state(), len(self.spawned), "failed" in self.read(answer["start"])),
+                         ("window", 1, False))
+        with unittest.mock.patch.object(claude, "spawn", lambda *given: 99999999):  # gone at once
+            answer = self.auto()
+        self.assertEqual((answer["state"], self.state(2)), ("ended", "ended"))
+        with unittest.mock.patch.object(claude, "claude_program", lambda project=None: None):
+            self.assertIn("not found", self.window.claude_run("t", answer["start"])["error"])
+            self.assertIn("not found", self.auto()["error"])
+        self.assertEqual(len(self.sketches.sends(self.sketch_id)), 2)
+
+    def test_the_link_stays_a_way(self) -> None:
+        answer = self.auto()
+        self.assertIn("running in its own window", self.window.claude_open("t", answer["start"])["error"])
+        self.change(answer["start"], born=1.0)
+        self.assertEqual(self.window.claude_open("t", answer["start"]), {})
+        self.assertEqual((len(self.opened), self.state(), self.read(answer["start"])["auto"]), (1, "opened", False))
+        # Unticked, or no Claude Code: as 2.2.0.
+        with unittest.mock.patch.object(claude, "claude_program", lambda project=None: None):
+            self.assertEqual(self.start()["state"], "opened")
+        self.assertEqual((len(self.opened), len(self.spawned)), (2, 1))
+        self.assertNotIn("auto", self.read(self.sketches.sends(self.sketch_id)[-1][2]["start"]))
+        with unittest.mock.patch.object(claude, "link_program", lambda: False):
+            self.assertEqual(self.auto()["state"], "window")  # no program for links is needed
+
+    def test_one_press_starts_one(self) -> None:
+        inside, go = threading.Event(), threading.Event()
+
+        def slow(command, folder, environment) -> int:
+            self.spawned.append(command)
+            inside.set()
+            go.wait(30)
+            return os.getpid()
+
+        with unittest.mock.patch.object(claude, "spawn", slow):
+            answers = []
+            first = threading.Thread(target=lambda: answers.append(self.auto()))
+            first.start()
+            self.assertTrue(inside.wait(30))
+            self.assertIn("being started", self.auto()["error"])
+            go.set()
+            first.join(30)
+        self.assertEqual((len(self.spawned), len(self.sketches.sends(self.sketch_id))), (1, 1))
+        ref = answers[0]["start"]
+        self.assertIn("running", self.window.claude_run("t", ref)["error"])
+        # Try again pressed twice at the same time.
+        self.change(ref, born=1.0)
+        threads = [threading.Thread(target=self.window.claude_run, args=("t", ref)) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(len(self.spawned), 2)
+
+    def test_stopped_between_writing_and_starting(self) -> None:
+        self.connect()
+        with unittest.mock.patch.object(claude, "spawn", side_effect=Cut()), self.assertRaises(Cut):
+            self.auto()
+        _, _, sent = self.sketches.sends(self.sketch_id)[-1]
+        self.assertEqual((self.state(), "pid" in self.read(sent["start"])), ("launching", False))
+        self.change(sent["start"], launched=time.time() - store.ASK_SECONDS - 1)
+        # It may have been started: "closed", which asks before starting again.
+        for _ in range(3):
+            self.assertEqual(self.state(), "closed")
+        self.assertNotIn("failed", self.window.claude_poll("t", self.sketch_id)["sends"]["1"])
+        # Never said that it starts, so nothing can have been started.
+        entry = self.read(sent["start"])
+        del entry["launched"]
+        self.entry(sent["start"]).write_text(json.dumps(entry))
+        shown = self.window.claude_poll("t", self.sketch_id)["sends"]["1"]
+        self.assertEqual((shown["state"], shown["failed"], self.spawned), ("ended", True, []))
+
+    def test_whether_the_last_start_may_still_join(self) -> None:
+        def unjoined() -> tuple:
+            found = self.window.claude_poll("t", None)["start"]
+            return found["connected"], found["unjoined"]
+
+        self.assertEqual(unjoined(), (False, False))
+        earlier = self.auto()["start"]
+        self.assertEqual(unjoined(), (False, False))  # not connected: nobody can know
+        self.change(earlier, launched=time.time() - 100)
+        self.connect()
+        self.assertEqual(unjoined(), (True, False))  # made without the connection
+        first = self.auto()["start"]
+        self.assertEqual(unjoined(), (True, True))
+        self.change(first, launched=time.time() - store.ASK_SECONDS - 1)
+        self.assertEqual(unjoined(), (True, True))  # slow, or asking something
+        second = self.auto()["start"]
+        self.sketches.use_start(second, SessionBase.SESSION)
+        self.assertEqual(unjoined(), (True, False))  # only the last one counts
+        third = self.auto()["start"]
+        self.change(third, born=1.0)  # gone
+        self.assertEqual(unjoined(), (True, False))
+        self.start()  # by link, which starts nothing by itself
+        self.assertEqual(unjoined(), (True, False))
+
+    def test_a_started_session_keeps_its_window(self) -> None:
+        self.connect()
+        ref = self.auto()["start"]
+        self.sketches.use_start(ref, SessionBase.SESSION)
+        sent = lambda: self.window.claude_poll("t", self.sketch_id)["sends"]["1"]
+        self.assertEqual((sent()["state"], sent()["window"]), ("started", True))
+        self.change(ref, born=1.0)
+        self.assertEqual((sent()["state"], "window" in sent()), ("started", False))
+        link = self.start()["start"]
+        self.sketches.use_start(link, SessionBase.SESSION)
+        self.assertNotIn("window", self.window.claude_poll("t", self.sketch_id)["sends"]["2"])
+
+    def test_show_window(self) -> None:
+        ref = self.auto()["start"]
+        with unittest.mock.patch.object(claude, "bring_to_front", return_value=True) as front:
+            self.assertEqual(self.window.claude_show("t", ref), {})
+            front.assert_called_once_with(os.getpid())
+            front.return_value = False
+            self.assertIn("could not be found", self.window.claude_show("t", ref)["error"])
+            self.change(ref, born=1.0)
+            self.assertIn("has closed", self.window.claude_show("t", ref)["error"])
+            self.assertIn("has closed", self.window.claude_show("t", "ASC-0000000000000000")["error"])
+            self.assertEqual(front.call_count, 2)
+
+    def test_only_from_the_window(self) -> None:
+        ref = self.auto()["start"]
+        for call in (lambda: self.window.claude_run("no", ref), lambda: self.window.claude_show("no", ref)):
+            self.assertIn("own page", call()["error"])
+        made = server.SketchServer(("127.0.0.1", 0), self.sketches)
+        threading.Thread(target=made.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(made.server_close)
+        self.addCleanup(made.shutdown)
+        for route in ("/api/start", "/api/run", f"/api/sketches/{self.sketch_id}/start"):
+            body = {**send_body(self.image), "folder": str(self.project), "auto": True}
+            self.assertEqual(control.request(made.server_address[1], "POST", route, body)[0], 404)
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_a_connection_of_2_2_is_still_current(self) -> None:
+        folder = published(self, "cc4b36c", "claude.py")
+        old = types.ModuleType("claude22")
+        old.__file__ = str(folder / "claude.py")
+        exec(compile((folder / "claude.py").read_text(encoding="utf-8"), old.__file__, "exec"), old.__dict__)
+        self.assertEqual((claude.EVENTS, claude.hook_command(), claude.ENTRYPOINTS),
+                         (old.EVENTS, old.hook_command(), old.ENTRYPOINTS))
+        offer_connect(self)
+        with unittest.mock.patch.object(old, "offered", lambda: True):
+            claude.config_dir().mkdir(exist_ok=True)
+            self.assertTrue(old.change_settings(True))
+        self.assertEqual(claude.connection(), "current")
+
+
+class TestVariantTest(Base):
+    """The test variant writes Claude's settings only into a folder that CLAUDE_CONFIG_DIR names."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        offer_connect(self)
+        # In place of ~/.claude, which no test may touch.
+        self.settings = self.folder / "claude"
+        self.settings.mkdir()
+        self.file = self.settings / "settings.json"
+        self.file.write_text('{"model": "x"}')
+        patch = unittest.mock.patch.object(claude, "config_dir", lambda: self.settings)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_without_the_variable_it_does_not_connect(self) -> None:
+        with unittest.mock.patch.object(store, "TEST", True):
+            with unittest.mock.patch.dict(os.environ):
+                del os.environ["CLAUDE_CONFIG_DIR"]
+                state = claude.settings_state()
+                self.assertEqual((state["offered"], state["refused"]), (False, None))
+                self.assertIn("test version", state["blocked"])
+                with self.assertRaisesRegex(store.StoreError, "test version"):
+                    claude.change_settings(True)
+                self.assertIn("test version", CaptureTest.bridge(self, "http://localhost:1/")
+                              .claude_connect("t", state["stamp"])["error"])
+                self.assertEqual(self.file.read_text(), '{"model": "x"}')
+            # Named, it connects.
+            self.assertEqual((claude.settings_state()["offered"], claude.blocked()), (True, None))
+            self.assertTrue(claude.change_settings(True))
+            with unittest.mock.patch.dict(os.environ):
+                del os.environ["CLAUDE_CONFIG_DIR"]
+                self.assertTrue(claude.settings_state()["connected"])
+                self.assertTrue(claude.change_settings(False))  # disconnecting stays allowed
+                self.assertTrue(json.loads(self.file.read_text()) == {"model": "x"})
+                claude.disconnect(self.sketches)
+
+    def test_the_real_program_is_as_before(self) -> None:
+        with unittest.mock.patch.dict(os.environ):
+            del os.environ["CLAUDE_CONFIG_DIR"]
+            self.assertEqual((claude.blocked(), claude.settings_state()["offered"]), (None, True))
+
+
+class ProgramTest(Base):
+    """Where Claude Code is looked for, and what environment a session gets."""
+
+    def test_only_a_real_claude_exe(self) -> None:
+        home, other, project, here = (self.folder / name for name in ("home dir", "other", "proj", "here"))
+        desktop = [self.folder / "Microsoft" / "WindowsApps", self.folder / "AnthropicClaude" / "app-1",
+                   self.folder / "Claude" / "claude-code" / "2.0", self.folder / "Packages" / "Claude_x" / "bin"]
+        local = home / ".local" / "bin"
+        for folder in (local, other, project, here, *desktop):
+            folder.mkdir(parents=True)
+            (folder / "claude.exe").write_bytes(b"")
+        scripts = self.folder / "scripts"
+        scripts.mkdir()
+        for name in ("claude.cmd", "claude.ps1", "claude.bat", "claude"):
+            (scripts / name).write_bytes(b"")
+
+        def found(*path: object, profile: Path = home) -> Path | None:
+            environment = {"UserProfile": str(profile), "Path": os.pathsep.join(map(str, path))}
+            with unittest.mock.patch.object(claude, "person_environment", lambda: environment):
+                return real_claude_program(project)
+
+        nobody = self.folder / "nobody"
+        self.assertEqual(found(other), local / "claude.exe")  # first, and not only from PATH
+        self.assertEqual(found(f'"{other}"', profile=nobody), other / "claude.exe")
+        cwd = os.getcwd()
+        os.chdir(here)
+        try:
+            self.assertIsNone(found(".", "", "relative", "\\\\server\\share", project, here, scripts, *desktop,
+                                    profile=nobody))
+            self.assertEqual(found(project, here, other, profile=nobody), other / "claude.exe")
+        finally:
+            os.chdir(cwd)
+
+    def test_a_real_one_cannot_be_started(self) -> None:
+        for command in (["C:/Users/x/.local/bin/claude.exe"], ["claude", "--version"]):
+            with self.assertRaises(SessionStarted):
+                subprocess.run(command)
+        with self.assertRaises(SessionStarted):
+            real_spawn(["C:/Program Files/x/claude.exe"], self.folder, {})
+
+    def test_the_person_s_environment(self) -> None:
+        added = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_CODE_ASC_TEST": "x",
+                 "ANTHROPIC_ASC_TEST": "x", "ASC_HOME": str(self.folder), "PORT": "8797", "_PYI_ASC_TEST": "x",
+                 "_MEIPASS2": "x", "TCL_LIBRARY": str(self.folder), "ASC_ONLY_HERE": "x"}
+        with unittest.mock.patch.dict(os.environ, added):
+            found = claude.person_environment()
+        names = {name.upper() for name in found}
+        self.assertTrue({"PATH", "USERPROFILE", "SYSTEMROOT", "CLAUDE_CONFIG_DIR"} <= names, sorted(names))
+        self.assertEqual(names & (set(added) - {"TCL_LIBRARY"}), set())
+        self.assertNotEqual(found.get("TCL_LIBRARY"), str(self.folder))
+        self.assertEqual(found["CLAUDE_CONFIG_DIR"], str(self.folder / "claude"))
+
+
+STAND_IN = r'''
+import ctypes, json, os, sys, time
+from ctypes import wintypes
+from pathlib import Path
+
+here = Path(sys.executable).parent
+k, u = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
+k.GetConsoleWindow.restype = u.GetForegroundWindow.restype = u.GetAncestor.restype = wintypes.HWND
+u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+u.IsIconic.argtypes = [wintypes.HWND]
+
+def write():
+    part = here / f"got-{os.getpid()}.part"
+    part.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(part, here / f"got-{os.getpid()}.json")
+
+def window():
+    root = u.GetAncestor(k.GetConsoleWindow(), 3)
+    return {"iconic": bool(u.IsIconic(root)), "foreground": u.GetForegroundWindow() == root}
+
+data = {"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}
+time.sleep(1)
+data["window"] = window()
+write()
+end = time.monotonic() + 8
+while time.monotonic() < end:
+    time.sleep(0.2)
+    if window() != data["window"]:
+        data["later"] = window()
+        write()
+'''
+
+
+@unittest.skipUnless(os.name == "nt", "Windows only")
+class StandInTest(StartBase):
+    """The starting itself, with a program of our own that writes down what it was given. Its
+    window is on the screen for a few seconds, minimized."""
+
+    AWKWARD = ['--name', 'a "q" %PATH% & ^ ! b\\', '--remote-control', '-x \\"', '"', 'end\\\\', '', '%TEMP%',
+               'line one\nC:\\dir\\ \u00e9\u4e2d\nReference ASC-0123456789abcdef']
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        try:
+            import PyInstaller  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("PyInstaller is in the build's Python only") from None
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(folder.cleanup)
+        cls.made = Path(folder.name).resolve()
+        (cls.made / "standin.py").write_text(STAND_IN, encoding="utf-8")
+        subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--console", "--name", "claude",
+                        "standin.py"], cwd=cls.made, check=True, capture_output=True, timeout=120)
+        cls.program = cls.made / "dist" / "claude" / "claude.exe"
+
+    def got(self, pid: int, key: str = "window") -> dict:
+        path = self.program.with_name(f"got-{pid}.json")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if path.is_file() and key in (found := json.loads(path.read_text(encoding="utf-8"))):
+                return found
+            time.sleep(0.1)
+        self.fail(f"The stand-in wrote no {key}")
+
+    def end(self, pid: int) -> None:
+        """Waits for a stand-in to end, which it does by itself, and frees its files."""
+        deadline = time.monotonic() + 30
+        while store.process_born(pid) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.addCleanup(lambda: None)
+
+    def test_given_exactly(self) -> None:
+        folder = self.folder / "Pro j\u00e9ct & 100% ^ !x!"
+        folder.mkdir()
+        with unittest.mock.patch.dict(os.environ, CLAUDECODE="1", ANTHROPIC_ASC_TEST="x", CLAUDE_CODE_ASC_TEST="x"):
+            environment = claude.person_environment()
+            pid = real_spawn([str(self.program), *self.AWKWARD], folder, environment)
+        got = self.got(pid)
+        self.assertEqual((got["argv"], Path(got["cwd"])), (self.AWKWARD, folder))
+        names = {name.upper() for name in got["env"]}
+        self.assertEqual(names & {"CLAUDECODE", "ANTHROPIC_ASC_TEST", "CLAUDE_CODE_ASC_TEST", "ASC_HOME", "PORT"}, set())
+        self.assertEqual(got["env"]["CLAUDE_CONFIG_DIR"], str(self.folder / "claude"))
+        self.assertEqual(got["window"], {"iconic": True, "foreground": False})
+        # Show window, asked for by a process without a console, as the window program is.
+        code = (f"import sys; sys.path.insert(0, {str(store.SOURCE)!r}); import claude; "
+                f"sys.exit(0 if claude.bring_to_front({pid}) else 3)")
+        done = subprocess.run([str(Path(sys.executable).with_name("pythonw.exe")), "-B", "-c", code],
+                              creationflags=subprocess.DETACHED_PROCESS, timeout=30)
+        self.assertEqual((done.returncode, self.got(pid, "later")["later"]["iconic"]), (0, False))
+        self.end(pid)
+
+    def test_a_whole_start_and_it_outlives_the_program(self) -> None:
+        # A program of its own starts the session, from within a job that ends what is in it.
+        code = f"""
+import ctypes, sys, unittest.mock
+from ctypes import wintypes
+sys.path.insert(0, {str(store.SOURCE)!r})
+import claude, store
+
+class Limits(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("flags", wintypes.DWORD), ("c", ctypes.c_size_t * 2),
+                ("d", wintypes.DWORD), ("e", ctypes.c_size_t), ("f", wintypes.DWORD * 2),
+                ("g", ctypes.c_uint64 * 6), ("h", ctypes.c_size_t * 4)]
+
+kernel32 = ctypes.WinDLL("kernel32")
+kernel32.CreateJobObjectW.restype = kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+job = wintypes.HANDLE(kernel32.CreateJobObjectW(None, None))
+limits = Limits(flags=0x2000 | 0x800)  # ends its processes when closed; breaking away is allowed
+assert kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+assert kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(kernel32.GetCurrentProcess()))
+claude.claude_program = lambda project=None: {str(self.program)!r}
+sketches = store.Store()
+with sketches.held_start(sys.argv[1]):
+    pass
+claude.run_start(sketches, sys.argv[1])
+"""
+        with unittest.mock.patch.object(claude, "spawn", side_effect=OSError(1, "not yet")), \
+                unittest.mock.patch.object(claude, "claude_program", lambda project=None: self.program):
+            ref = self.start('N "1" & 2', auto=True, remote=True)["start"]
+        subprocess.run([sys.executable, "-B", "-c", code, ref], check=True, timeout=60)
+        pid = json.loads(self.entry(ref).read_text())["pid"]
+        self.assertTrue(store.runs(json.loads(self.entry(ref).read_text())))
+        got = self.got(pid)
+        _, folder, _ = self.sketches.sends(self.sketch_id)[-1]
+        self.assertEqual(got["argv"], ["--name", 'N "1" & 2', "--remote-control", 'N "1" & 2',
+                                       claude.start_text(folder / "brief.md", ref)])
+        self.assertEqual(Path(got["cwd"]), self.project)
+        self.end(pid)
 
 
 if __name__ == "__main__":

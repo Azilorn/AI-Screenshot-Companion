@@ -166,6 +166,7 @@ class Window:
         self.sketches = sketches
         self.url = url
         self.token = token  # in the page this process serves; every call of the bridge brings it
+        self.starting = threading.Lock()
         self.ready = threading.Event()
         self.may_close = False
         self.saving = threading.Lock()
@@ -186,7 +187,7 @@ class Window:
                                self.claude_state, self.claude_connect, self.claude_disconnect,
                                self.claude_poll, self.claude_send, self.claude_cancel,
                                self.claude_send_again, self.claude_start, self.claude_open,
-                               self.claude_browse)
+                               self.claude_run, self.claude_show, self.claude_browse)
 
     # ---- the page's bridge, each on a thread of its own
 
@@ -262,19 +263,25 @@ class Window:
 
     # Sessions are listed and sent to only here, never by a route: the message a session gets says
     # that the person pressed Send.
-    def claude_poll(self, token: str, sketch_id: str | None, project: str | None = None) -> dict:
+    def claude_poll(self, token: str, sketch_id: str | None, project: str | None = None,
+                    follow: str | None = None) -> dict:
         """The open sessions, how far the sketch's sends got, every send still in the line, which
         sessions took another's place at a /clear, and where a new session can be started.
-        `project` is the folder chosen for one."""
+        `project` is the folder chosen for one, and `follow` the reference of a start whose session
+        the page wants to know."""
         def polled() -> dict:
             self.sketches.settle()
             sessions = claude.open_sessions(self.sketches)
             idle = claude.unattended(sessions)
-            return {"sessions": sessions,
-                    "sends": self.sketches.delivery(store.check_id(sketch_id), idle, claude.connected())
+            followed = self.sketches.start(follow)
+            connected = claude.connected()
+            return {"followed": followed.get("session") if followed else None,
+                    "sessions": sessions,
+                    "sends": self.sketches.delivery(store.check_id(sketch_id), idle, connected)
                     if sketch_id else {},
                     "line": self.sketches.waiting_sends(idle), "moved": self.sketches.moved_sessions(),
-                    "start": {"offered": claude.link_program(),
+                    "start": {"offered": claude.link_program(), "program": bool(claude.claude_program()),
+                              "connected": connected, "unjoined": self.sketches.unjoined_start(connected),
                               "projects": claude.projects(self.sketches, project)}}
 
         return self.answer(token, polled)
@@ -289,35 +296,53 @@ class Window:
 
         return self.answer(token, sent)
 
-    # A link is opened only from here, by the person's Send or Open again.
+    # A link is opened and a session started only from here, by the person's clicks.
     def claude_start(self, token: str, sketch_id: str, body: dict) -> dict:
-        """Saves the send and opens the link of a new session in `body["folder"]`, to be named
-        `body["name"]`. Where the link cannot be opened, the send is saved all the same."""
+        """Saves the send and starts a new session in `body["folder"]`, to be named `body["name"]`:
+        by itself in a window of its own (`body["auto"]`, with Remote Control if `body["remote"]`),
+        else by opening the link. Where that fails, the send is saved all the same."""
         def started() -> dict:
             if not isinstance(body, dict):
                 raise store.StoreError("Nothing to send")
-            if not claude.link_program():
+            auto = body.get("auto") is True
+            if auto and not claude.claude_program():
+                raise store.StoreError("Claude Code for the terminal was not found", 409)
+            if not auto and not claude.link_program():
                 raise store.StoreError("No program on this computer opens claude: links", 409)
             folder = str(claude.project_folder(body.get("folder")))
             name = store.session_name(body.get("name", ""))
+            if auto:
+                name = name.lstrip("- ")  # it would be taken for a flag
             request = {key: body.get(key) for key in ("choice", "notes", "pages")}
+            start = {"folder": folder, "name": name, "seen": claude.connected()}
+            if auto:
+                start.update(auto=True, remote=body.get("remote") is True)
             # "this": the session that reads the brief is the new one, and starts no other.
-            answer = self.sketches.send(store.check_id(sketch_id), {**request, "target": "this"},
-                                        start={"folder": folder, "name": name, "seen": claude.connected()})
+            answer = self.sketches.send(store.check_id(sketch_id), {**request, "target": "this"}, start=start)
             # The send is saved: nothing from here on may make the page say that it was not.
             with contextlib.suppress(OSError, store.StoreError):
                 self.sketches.add_project(folder)
             try:
-                claude.open_start(self.sketches, answer["start"])
+                (claude.run_start if auto else claude.open_start)(self.sketches, answer["start"])
             except (OSError, ValueError, store.StoreError) as problem:
                 answer["problem"] = str(problem)
-            answer["state"] = "opened"
+            answer["auto"] = auto
+            answer["state"] = "ended" if auto else "opened"
             with contextlib.suppress(OSError, store.StoreError):
                 sends = self.sketches.delivery(sketch_id, connected=claude.connected())
                 answer["state"] = sends[str(answer["send"])]["state"]
             return answer
 
-        return self.answer(token, started)
+        def once() -> dict:
+            # One press starts one session, also if the click comes twice.
+            if not self.starting.acquire(blocking=False):
+                raise store.StoreError("A session is being started", 409)
+            try:
+                return started()
+            finally:
+                self.starting.release()
+
+        return self.answer(token, once)
 
     def claude_open(self, token: str, ref: str) -> dict:
         def opened() -> dict:
@@ -325,6 +350,21 @@ class Window:
             return {}
 
         return self.answer(token, opened)
+
+    def claude_run(self, token: str, ref: str) -> dict:
+        """Try again: for a start whose session is not running."""
+        def again() -> dict:
+            claude.run_start(self.sketches, ref)
+            return {}
+
+        return self.answer(token, again)
+
+    def claude_show(self, token: str, ref: str) -> dict:
+        def shown() -> dict:
+            claude.show_window(self.sketches, ref)
+            return {}
+
+        return self.answer(token, shown)
 
     def claude_browse(self, token: str) -> dict:
         """The folder window of Windows. {"folder"} for the chosen one, or {}."""

@@ -252,7 +252,9 @@ body.no-panel #panel { display: none; }
 #project-row { display: flex; gap: 0.375rem; }
 #project { flex: 1; min-width: 0; }
 #session-name { width: 100%; min-width: 0; }
-#name-info:empty { display: none; }
+#name-info:empty, #auto-info:empty { display: none; }
+#start-part .check { display: flex; align-items: center; gap: 0.375rem; }
+#auto-part:not([hidden]) { display: flex; flex-direction: column; gap: 0.25rem; }
 #send-info { color: var(--muted); overflow-wrap: anywhere; }
 #send-info:empty { display: none; }
 #claude-addition { margin: 0; padding: 0.5rem; max-height: 40vh; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 0.25rem; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.75rem; }

@@ -1,5 +1,5 @@
 """Claude Code: the hooks in its settings, its open sessions, the process that waits in each one, and
-new sessions started by a link into the Claude app.
+new sessions, which start by themselves in a terminal window or by a link into the Claude app.
 docs/design.md describes them.
 
 The data folder is read and written only through store.py. What is read of Claude's own folder is its
@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -207,20 +208,33 @@ def projects(sketches: store.Store, chosen: object = None) -> list[dict]:
             for path in listed.values()]
 
 
-def start_url(folder: Path, brief: Path, ref: str) -> str:
-    """The link. Its text is the person's own prompt once they press Enter, so nothing in it comes
-    from a sketch: no title, which a stranger's file could choose, and no note."""
-    text = ("AI-Screenshot-Companion has marked-up screenshots for you. Read this file and look at "
+def start_text(brief: Path, ref: str) -> str:
+    """A new session's first message. It is the person's own prompt, so nothing in it comes from a
+    sketch: no title, which a stranger's file could choose, and no note."""
+    return ("AI-Screenshot-Companion has marked-up screenshots for you. Read this file and look at "
             f"the pictures beside it, then do what its notes ask:\n{brief}\nReference {ref}")
+
+
+def start_url(folder: Path, brief: Path, ref: str) -> str:
+    """The link into the Claude app, which fills in the message."""
+    text = start_text(brief, ref)
     return (f"{LINK}folder={quote(str(folder), safe='', errors='replace')}"
             f"&q={quote(text, safe='', errors='replace')}")
 
 
-def open_start(sketches: store.Store, ref: object) -> None:
-    """Opens the link of a start that no session has taken up yet."""
+def _unused(sketches: store.Store, ref: object) -> dict:
+    """The start of `ref`, if no session has taken it up and none is running for it."""
     entry = sketches.start(ref)
     if not entry or "used" in entry:
         raise store.StoreError("That start has been used, or is more than a week old", 409)
+    if store.runs(entry):
+        raise store.StoreError("Its session is running in its own window already", 409)
+    return entry
+
+
+def open_start(sketches: store.Store, ref: object) -> None:
+    """Opens the link of a start that no session has taken up yet."""
+    entry = _unused(sketches, ref)
     folder = project_folder(entry.get("folder"))
     brief = sketches.send_folder(entry) / "brief.md"
     if not brief.is_file():
@@ -234,6 +248,184 @@ def open_start(sketches: store.Store, ref: object) -> None:
         open_link(url)
     except OSError as problem:
         raise store.StoreError(f"The Claude app could not be opened ({problem.strerror or problem})", 502) from None
+    if entry.get("auto"):  # from here on it is a start by link
+        with sketches.held_start(entry["ref"]) as held:
+            if held:
+                sketches.save_start({**held, "auto": False})
+
+
+# ---- new sessions in a terminal window of their own, which start by themselves
+
+# Where a claude.exe is the Claude desktop app's or its alias, not Claude Code for the terminal.
+DESKTOP_COPIES = ("\\windowsapps\\", "\\anthropicclaude\\", "\\claude\\claude-code\\", "\\packages\\claude")
+
+
+def person_environment() -> dict[str, str]:
+    """The person's own environment as Windows makes it for a program they start: without anything
+    this process got from the program or Claude session that started it."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32, advapi32, userenv = (ctypes.WinDLL(name, use_last_error=True)
+                                   for name in ("kernel32", "advapi32", "userenv"))
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    userenv.CreateEnvironmentBlock.argtypes = [ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.BOOL]
+    userenv.DestroyEnvironmentBlock.argtypes = [ctypes.c_void_p]
+    token, block = wintypes.HANDLE(), ctypes.c_void_p()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x000E, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not userenv.CreateEnvironmentBlock(ctypes.byref(block), token, False):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.CloseHandle(token)
+    found, at = {}, block.value
+    try:
+        while line := ctypes.wstring_at(at):
+            name, _, value = line.partition("=")
+            if name:  # not the drives' current folders, which start with "="
+                found[name] = value
+            at += 2 * (len(line.encode("utf-16-le", "surrogatepass")) // 2 + 1)
+    finally:
+        userenv.DestroyEnvironmentBlock(block)
+    # Where the person's Claude settings are, if this process was told: the hooks are there.
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        found = {name: value for name, value in found.items() if name.upper() != "CLAUDE_CONFIG_DIR"}
+        found["CLAUDE_CONFIG_DIR"] = os.path.abspath(os.environ["CLAUDE_CONFIG_DIR"])
+    return found
+
+
+def claude_program(project: Path | None = None) -> Path | None:
+    """Claude Code for the terminal: `claude.exe` in `~/.local/bin`, then in the folders of the
+    person's PATH. Never a script, whose arguments would pass through a shell, never the desktop
+    app's, and never one in the current or the project's folder. The only place it is looked for,
+    and the tests stand in for it."""
+    if os.name != "nt":
+        return None
+    try:
+        environment = {name.upper(): value for name, value in person_environment().items()}
+    except OSError:
+        return None
+    key = lambda path: os.path.normcase(os.path.normpath(str(path)))
+    barred = {key(os.getcwd()), *([key(project)] if project else [])}
+    folders = [os.path.join(environment.get("USERPROFILE", ""), ".local", "bin"),
+               *environment.get("PATH", "").split(os.pathsep)]
+    for folder in folders:
+        folder = folder.strip().strip('"')
+        if not _local(folder) or key(folder) in barred:
+            continue
+        path = Path(folder) / "claude.exe"
+        try:
+            if not path.is_file():
+                continue
+            real = str(path.resolve()).lower()
+        except (OSError, RuntimeError):
+            continue
+        if _local(real) and not any(part in real or part in str(path).lower() for part in DESKTOP_COPIES):
+            return path
+    return None
+
+
+def spawn(command: list[str], folder: Path, environment: dict[str, str]) -> int:
+    """Starts the program in a console window of its own, minimized and without the focus, and
+    answers its process ID. It is not ended with this program. No shell. The only place a session is
+    started, and the tests stand in for it."""
+    import ctypes
+
+    window = subprocess.STARTUPINFO()
+    window.dwFlags = subprocess.STARTF_USESHOWWINDOW
+    window.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+    kernel32 = ctypes.WinDLL("kernel32")
+    # PyInstaller points Windows at this program's own DLLs, which a child would inherit.
+    ours = ctypes.create_unicode_buffer(32768)
+    had = kernel32.GetDllDirectoryW(len(ours), ours)
+    kernel32.SetDllDirectoryW(None)
+    try:
+        def started(flags: int) -> int:
+            process = subprocess.Popen(command, cwd=folder, env=environment, startupinfo=window,
+                                       creationflags=subprocess.CREATE_NEW_CONSOLE | flags)
+            process.returncode = 0  # it is left to run: nothing here waits for it
+            return process.pid
+
+        try:
+            # Also leaves a job that would end it together with whatever started this program.
+            return started(subprocess.CREATE_BREAKAWAY_FROM_JOB)
+        except PermissionError:
+            return started(0)
+    finally:
+        kernel32.SetDllDirectoryW(ours if had else None)
+
+
+def _short_name(folder: Path) -> str:
+    return store.session_name(folder.name)[:40].lstrip("- ").strip() or "New session"
+
+
+def run_start(sketches: store.Store, ref: object) -> None:
+    """Starts the session of a start in a window of its own. Under the lock, and only while none
+    runs for it, so that one press starts one."""
+    with sketches.held_start(ref) as held:
+        entry = _unused(sketches, ref)
+        folder = project_folder(entry.get("folder"))
+        brief = sketches.send_folder(entry) / "brief.md"
+        if not brief.is_file():
+            raise store.StoreError("The files of that send have gone", 409)
+        program = claude_program(folder)
+        if not program:
+            raise store.StoreError("Claude Code for the terminal was not found", 409)
+        name = str(entry.get("name", "")).lstrip("- ").strip()  # a name must not look like a flag
+        command = [str(program), *(["--name", name] if name else []),
+                   *(["--remote-control", name or _short_name(folder)] if entry.get("remote") else []),
+                   start_text(brief, entry["ref"])]
+        # Said before it is started: after a crash in between, it is not started again unasked.
+        entry = {key: value for key, value in held.items() if key not in ("pid", "born", "failed")}
+        entry.update(auto=True, launched=time.time())
+        sketches.save_start(entry)
+        try:
+            pid = spawn(command, folder, person_environment())
+        except (OSError, ValueError) as problem:
+            sketches.save_start({**entry, "failed": True})
+            raise store.StoreError(f"Claude Code could not be started ({getattr(problem, 'strerror', None) or problem})",
+                                   502) from None
+        born = store.process_born(pid)
+        sketches.save_start({**entry, "pid": pid, "born": born, **({} if born else {"failed": True})})
+
+
+def show_window(sketches: store.Store, ref: object) -> None:
+    """Brings the window of a started session to the front, at the person's click."""
+    entry = sketches.start(ref)
+    if not entry or not store.runs(entry):
+        raise store.StoreError("That window has closed", 409)
+    if not bring_to_front(entry["pid"]):
+        raise store.StoreError("That window could not be found: it is on the taskbar", 409)
+
+
+def bring_to_front(pid: int) -> bool:
+    """The window of the process's console. Its process is asked for it, which works both for the
+    old console window and for Windows Terminal, whose window owns the console's hidden one."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32, user32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
+    kernel32.GetConsoleWindow.restype = wintypes.HWND
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    for name in ("ShowWindow", "IsIconic", "IsWindowVisible", "SetForegroundWindow"):
+        getattr(user32, name).argtypes = [wintypes.HWND] + ([ctypes.c_int] if name == "ShowWindow" else [])
+    if not kernel32.AttachConsole(pid):  # the window program has no console of its own
+        return False
+    try:
+        window = kernel32.GetConsoleWindow()
+        window = window and user32.GetAncestor(window, 3)  # GA_ROOTOWNER
+    finally:
+        kernel32.FreeConsole()
+    if not window or not user32.IsWindowVisible(window):
+        return False
+    if user32.IsIconic(window):
+        user32.ShowWindow(window, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(window)
+    return True
 
 
 # ---- the hook
@@ -323,7 +515,7 @@ def _prompted(sketches: store.Store, given: dict, out) -> int:
     if os.environ.get("CLAUDE_CODE_ENTRYPOINT") not in ENTRYPOINTS or not isinstance(prompt, str):
         return 0
     for ref in prompted.REFERENCE.findall(prompt)[:5]:
-        entry = sketches.use_start(ref)
+        entry = sketches.use_start(ref, given.get("session_id"))
         if entry:
             name = store.session_name(entry.get("name", ""))
             if name and not given.get("session_title"):  # a name the person gave stays
@@ -379,6 +571,15 @@ def offered() -> bool:
     """Whether Connect is offered. Not from source, where a companion.py that has gone makes Python
     itself exit 2."""
     return store.FROZEN
+
+
+def blocked() -> str | None:
+    """Why this program never connects here, or None. The test variant is for trying things out, and
+    writes Claude's settings only into a folder that CLAUDE_CONFIG_DIR names."""
+    if store.TEST and not os.environ.get("CLAUDE_CONFIG_DIR"):
+        return ("This is the test version. It does not connect unless CLAUDE_CONFIG_DIR is set, so that "
+                "your own Claude settings stay as they are.")
+    return None
 
 
 def _entry(event: str) -> dict:
@@ -521,9 +722,9 @@ def joins() -> bool:
 
 def settings_state() -> dict:
     """What the window shows before Connect or Disconnect: {"file", "connected", "addition",
-    "stamp", "refused", "warning"}."""
+    "stamp", "refused", "warning", "blocked"}. With "blocked", Connect is off and Disconnect not."""
     path = config_dir() / "settings.json"
-    found = {"file": str(path), "connected": False, "old": connection() == "old", "offered": offered(), "stamp": "", "refused": None,
+    found = {"file": str(path), "connected": False, "old": connection() == "old", "offered": offered() and not blocked(), "blocked": blocked(), "stamp": "", "refused": None,
              "warning": None,
              "addition": json.dumps({"hooks": {event: [{"hooks": [_entry(event)]}] for event in EVENTS}},
                                     indent=2)}
@@ -544,6 +745,8 @@ def settings_state() -> dict:
 def change_settings(connect: bool, stamp: str | None = None) -> bool:
     """Adds or removes our hooks. `stamp` is that of the file the person was shown. Whether the file
     was written. The first time, a copy is kept beside it."""
+    if connect and blocked():
+        raise store.StoreError(blocked(), 409)
     if connect and not offered():
         raise store.StoreError("Only the installed program connects to Claude Code.", 409)
     try:

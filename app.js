@@ -3061,6 +3061,7 @@ function setDoc(next) {
   $('pages').replaceChildren();
   send.choice = null;
   send.picked = null;
+  if (send.follow && send.follow.sketch !== doc.id) send.follow = null;
   send.states = {};
   send.last = null;
   $('banner').hidden = true;
@@ -3600,7 +3601,7 @@ $('btn-picture-close').addEventListener('click', () => $('dlg-picture').close())
 // ---------------------------------------------------------------- send panel and your AI's question
 
 // `picked` is a choice made by hand since this sketch was opened; it is also remembered for the next.
-const send = { choice: null, picked: null, listeners: [], claude: [], line: [], moved: {}, start: { offered: false, projects: [] }, project: readStored('project', ''), polled: false, looking: Boolean(bridgeToken()), states: {}, last: null, busy: false };
+const send = { choice: null, picked: null, listeners: [], claude: [], line: [], moved: {}, start: { offered: false, program: false, connected: false, unjoined: false, projects: [] }, project: readStored('project', ''), auto: readStored('startAuto', true), remote: readStored('startRemote', true), follow: null, followed: '', startedAt: -Infinity, polled: false, looking: Boolean(bridgeToken()), states: {}, last: null, busy: false };
 // Claude sessions are listed and sent to only through the window, never by the page's server.
 const hasClaude = () => Boolean(bridge() && bridge().claude_poll);
 
@@ -3623,9 +3624,18 @@ function claudeLabel(c) {
 // The chosen folder of a new Claude session, if it is one that is listed.
 const project = () => send.start.projects.find((p) => p.path === send.project);
 
+// A new Claude session can be started, or its link opened; and it starts by itself.
+const canStart = () => Boolean(send.start.offered || send.start.program);
+const startsItself = () => Boolean(send.start.program && send.auto);
+const AGAIN_MS = 1500; // after a new session's send, before another may be made
+const FOLLOW_MS = 5 * 60 * 1000; // a session that joins later than this no longer takes "Send to"
+// A new session as the default: where its link opens, as in 2.2, or it starts by itself and a
+// project is set, so that Send is not off from the beginning.
+const defaultNew = () => (send.start.offered || (send.start.program && project()) ? 'start' : 'paste');
+
 // The "Send to" list, in order: sessions that wait for this very sketch, Claude sessions, other
-// sessions that run `wait`, a new Claude session where claude: links have a program, and a new
-// session by a line to paste.
+// sessions that run `wait`, a new Claude session where it can be started, and a new session by a
+// line to paste.
 function sendOptions() {
   // In the window, until the bridge has said which sessions there are.
   if (send.looking) return [{ key: '', name: '', label: 'Looking for sessions...', off: true, looking: true }];
@@ -3635,7 +3645,7 @@ function sendOptions() {
     ...waits.filter((w) => w.asked),
     ...send.claude.map((c) => ({ key: `claude:${c.id}`, name: c.name, label: claudeLabel(c), session: c.id, off: !c.joined })),
     ...waits.filter((w) => !w.asked),
-    ...(send.start.offered ? [{ key: 'start', name: 'New Claude session', label: 'New Claude session', start: true, off: !project() || project().gone }] : []),
+    ...(canStart() ? [{ key: 'start', name: 'New Claude session', label: 'New Claude session', start: true, off: !project() || project().gone }] : []),
     { key: 'paste', name: 'New session (line to paste)', label: 'New session (line to paste)', paste: true },
   ];
 }
@@ -3647,8 +3657,8 @@ function chosenTo(options = sendOptions()) {
   const waiting = options.find((o) => o.wait);
   let want = send.picked || (options[0].asked && options[0]) || readStored('sendTo', null)
     || (doc.ask && waiting) || { key: 'new' };
-  // 'new' is a new session by default, and what 2.1 stored: by link where that is offered.
-  if (want.key === 'new' || (want.key === 'start' && !send.start.offered)) want = { key: send.start.offered ? 'start' : 'paste' };
+  // 'new' is a new session by default, and what 2.1 stored: a new Claude session where that can be.
+  if (want.key === 'new' || (want.key === 'start' && !canStart())) want = { key: defaultNew() };
   // After /clear the session has a new ID, and the choice goes with it.
   let id = String(want.key).startsWith('claude:') ? want.key.slice(7) : '';
   for (let step = 0; step < 100 && send.moved[id]; step += 1) id = send.moved[id];
@@ -3693,13 +3703,19 @@ function refreshSendTo() {
     option.disabled = Boolean(o.off) && !o.start;
   });
   if (select.value !== to.key) select.value = to.key;
+  // Ticked to start itself: nothing else is needed. Else the link needs a program that opens it.
+  const noLink = to.start && !startsItself() && !send.start.offered;
+  if (noLink) to.off = true;
   let info = '';
   if (to.looking) info = '';
   else if (to.gone) info = send.polled ? `${to.name} has closed. Choose where to send.` : 'Looking for sessions';
-  else if (to.start) info = !to.off ? 'The Claude app opens with it filled in. Press Enter there to start.'
+  else if (noLink) info = 'No program on this computer opens claude: links. Tick Start automatically.';
+  else if (to.start) info = !to.off
+    ? (startsItself() ? `Claude starts in a window of its own, minimized.${send.start.connected ? '' : ' Each send starts a new session.'}` : 'The Claude app opens with it filled in. Press Enter there to start.')
     : project() ? 'That folder has gone. Choose another.' : 'Choose a project first.';
   else if (to.off) info = 'This session joins after its next reply.';
   else if (to.paste && !eligible().length) info = 'It is saved, and you get a line to paste into a new session.';
+  else if (to.key === send.followed) info = `Send to is now ${to.name}, the session just started.`;
   if ($('send-info').textContent !== info) $('send-info').textContent = info;
   refreshStart(to);
   return to;
@@ -3728,16 +3744,32 @@ function refreshStart(to) {
   const chosen = project() ? send.project : '';
   if (select.value !== chosen) select.value = chosen;
   select.title = chosen;
-  // Only a connection of this version can name the session.
-  const named = Boolean(claudeSettings && claudeSettings.connected);
+  const auto = startsItself();
+  $('start-auto').checked = auto;
+  $('start-auto').disabled = !send.start.program;
+  const missing = send.start.program ? '' : 'Needs Claude Code for the terminal. The README says how to get it.';
+  if ($('auto-info').textContent !== missing) $('auto-info').textContent = missing;
+  $('auto-part').hidden = !auto;
+  $('start-remote').checked = Boolean(send.remote);
+  // A session that starts by itself is named as it starts. By link, only the connection can name it.
+  const named = auto || Boolean(claudeSettings && claudeSettings.connected);
   $('session-name').disabled = !named;
   let note = '';
   if (!named) {
-    note = !claudeSettings || !(claudeSettings.offered || claudeSettings.old) ? 'Naming needs the connection to Claude, which the installed program makes.'
+    note = claudeSettings && claudeSettings.blocked ? 'Naming needs the connection to Claude, which this test version does not make here.'
+      : !claudeSettings || !(claudeSettings.offered || claudeSettings.old) ? 'Naming needs the connection to Claude, which the installed program makes.'
       : claudeSettings.old ? 'Naming needs the connection brought up to date: press Update Claude connection.'
         : 'Naming needs the connection to Claude: press Connect to Claude.';
   }
   if ($('name-info').textContent !== note) $('name-info').textContent = note;
+}
+
+for (const [box, key] of [['start-auto', 'auto'], ['start-remote', 'remote']]) {
+  $(box).addEventListener('change', () => {
+    send[key] = $(box).checked;
+    store(key === 'auto' ? 'startAuto' : 'startRemote', send[key]);
+    refreshSend();
+  });
 }
 
 function chooseProject(path) {
@@ -3775,6 +3807,12 @@ const STATES = {
   // A new session of which the program cannot know, and one it no longer follows.
   opened: ['Opened in the Claude app. Press Enter there if you have not', 'Opened in Claude'],
   lapsed: ['Saved. If no session was started, paste the line into one', 'Saved'],
+  // A new session that starts by itself.
+  launching: ['Starting\u2026', 'Starting'],
+  asking: ['Taking longer than usual. Claude may be asking something in its window', 'Slow to start'],
+  window: ['Opened in its own window', 'Opened'],
+  ended: ['It ended before it started', 'Not started'],
+  closed: ['Its window has closed', 'Window closed'],
 };
 const isClosed = (id) => send.polled && !send.claude.some((c) => c.id === id);
 
@@ -3785,14 +3823,23 @@ function showSendState() {
   const number = send.last ? send.last.number : p && p.sent && p.sent.send;
   const state = send.states[number];
   const kind = state ? state.state : send.last && send.last.start ? send.last.state : 'waiting';
-  // A new session that may still be started by its link.
-  const pending = kind === 'starting' || kind === 'opened';
-  const start = pending ? (state && state.start) || send.last.start : null;
-  const problem = (pending || kind === 'lapsed') && send.last && send.last.problem;
-  // Where nobody can know that it has not started, Open again asks first.
-  $('btn-open-again').dataset.ask = kind === 'opened' && !problem ? 'yes' : '';
-  $('btn-open-again').hidden = !start || !hasClaude();
-  $('btn-open-again').dataset.start = start || '';
+  const link = kind === 'starting' || kind === 'opened'; // may still be started by its link
+  const failed = kind === 'ended' || kind === 'closed'; // its window is gone
+  const ref = (state && state.start) || (send.last && send.last.start) || '';
+  const problem = (link || failed || kind === 'lapsed') && send.last && send.last.problem;
+  const show = (id, shown) => {
+    $(id).hidden = !shown || !ref || !hasClaude();
+    $(id).dataset.start = ref;
+  };
+  // Also when it has started: it may stand at a permission question in its window.
+  show('btn-show-window', kind === 'asking' || kind === 'window' || Boolean(state && state.window));
+  show('btn-try-again', failed && send.start.program);
+  show('btn-open-again', link || (failed && send.start.offered));
+  $('btn-open-again').textContent = failed ? 'Open in the Claude app' : 'Open again';
+  // Where nobody can know that it has not started, starting it again asks first.
+  const unsure = kind === 'closed' || (kind === 'ended' && !(state ? state.failed : problem));
+  $('btn-open-again').dataset.ask = $('btn-try-again').dataset.ask = unsure ? 'yes' : '';
+  if (kind === 'opened' && !problem) $('btn-open-again').dataset.ask = 'yes';
   if (!state && !send.last) {
     $('paste-box').hidden = true;
     if ($('send-result').dataset.state) $('send-result').textContent = $('send-result').dataset.state = '';
@@ -3800,28 +3847,42 @@ function showSendState() {
   }
   const name = state && send.claude.find((c) => c.id === state.session);
   const what = send.last ? `${send.last.many} (number ${number}) to ${send.last.name}` : `Send ${number}${name ? ` to ${name.name}` : ''}`;
-  const gone = state && state.session && !['delivered', 'cancelled'].includes(state.state) && isClosed(state.session);
-  const text = problem ? `${what}: saved. ${problem}. ${pending ? 'Press Open again, or paste the line.' : 'Paste the line into a session.'}`
-    : `${what}: ${gone ? 'That session has closed. It is kept in line in case it is opened again' : STATES[kind][0]}.`;
+  const gone = state && state.session && !['delivered', 'cancelled', 'started'].includes(state.state) && isClosed(state.session);
+  const told = gone ? 'That session has closed. It is kept in line in case it is opened again' : STATES[kind][0];
+  const press = ['btn-try-again', 'btn-open-again'].filter((id) => !$(id).hidden).map((id) => $(id).textContent);
+  const next = press.length ? `Press ${press.join(' or ')}, or paste the line.` : 'Paste the line into a session.';
+  const text = problem ? `${what}: saved. ${problem}. ${next}` : `${what}: ${told}${told.endsWith('\u2026') ? '' : '.'}`;
   if ($('send-result').textContent !== text) $('send-result').textContent = text;
   $('send-result').dataset.state = text;
   const line = (send.last && send.last.paste) || (state && state.paste);
   if (line) $('paste-line').value = line;
-  $('paste-box').hidden = !line || !(gone || pending || kind === 'lapsed');
+  $('paste-box').hidden = !line || !(gone || link || failed || kind === 'lapsed');
 }
 
-$('btn-open-again').addEventListener('click', async () => {
-  const { start, ask } = $('btn-open-again').dataset;
-  if (ask && !(await confirmed('It may have started already. Opening it again could start a second session.', 'Open again'))) return;
-  try {
-    await askClaude('claude_open', start);
-    if (send.last) send.last.problem = '';
-    toast('Opened in the Claude app.');
-  } catch (error) {
-    toast(error.message);
-  }
-  refreshSend();
+// A button of a new session's send: asks first where it could start a second one.
+function onStartButton(id, name, done) {
+  $(id).addEventListener('click', async () => {
+    const { start, ask } = $(id).dataset;
+    if (ask && !(await confirmed('It may have started already. This could start a second session.', $(id).textContent))) return;
+    try {
+      await askClaude(name, start);
+      done();
+    } catch (error) {
+      toast(error.message);
+    }
+    await pollClaude();
+    refreshSend();
+  });
+}
+const startedAgain = (state) => () => {
+  if (send.last) Object.assign(send.last, { problem: '', state });
+};
+onStartButton('btn-open-again', 'claude_open', () => {
+  startedAgain('opened')();
+  toast('Opened in the Claude app.');
 });
+onStartButton('btn-try-again', 'claude_run', startedAgain('launching'));
+onStartButton('btn-show-window', 'claude_show', () => {});
 
 const waitingRows = new Map(); // "sketch send" -> the elements of its row
 
@@ -3873,7 +3934,7 @@ function showCardState(card, p) {
   const state = p.sent && send.states[p.sent.send];
   const text = state ? STATES[state.state][1] : '';
   card.state.textContent = text;
-  card.state.classList.toggle('missed', Boolean(state) && ['missed', 'held', 'old'].includes(state.state));
+  card.state.classList.toggle('missed', Boolean(state) && ['missed', 'held', 'old', 'asking', 'ended'].includes(state.state));
   card.state.title = state ? STATES[state.state][0] : '';
 }
 
@@ -3897,7 +3958,7 @@ async function pollClaude() {
   const target = doc;
   let found;
   try {
-    found = await askClaude('claude_poll', target.id && target.revision ? target.id : null, send.project || null);
+    found = await askClaude('claude_poll', target.id && target.revision ? target.id : null, send.project || null, send.follow && send.follow.ref);
   } catch {
     return; // the last known states stay
   }
@@ -3907,8 +3968,30 @@ async function pollClaude() {
   send.start = found.start;
   send.looking = false;
   if (doc === target) send.states = found.sends;
+  followNewSession(found.followed);
   for (const p of doc.pages) if (cards.has(p.id)) showCardState(cards.get(p.id), p);
   refreshSend();
+}
+
+// Once the session that a send started has joined, the next send goes to it. `id` is the session
+// that took up the reference of that start. Not when something else is chosen by then, or late.
+// It is not stored as the person's choice, and when it closes "Send to" is a new session again.
+function followNewSession(id) {
+  if (send.picked && send.picked.followed) {
+    let now = send.picked.key.slice('claude:'.length);
+    for (let step = 0; step < 100 && send.moved[now]; step += 1) now = send.moved[now];
+    if (!send.claude.some((c) => c.id === now)) {
+      send.picked = { key: 'new' };
+      send.followed = '';
+    }
+  }
+  if (send.follow && (performance.now() > send.follow.until || chosenTo().key !== 'start')) send.follow = null;
+  const session = id && send.follow && send.claude.find((c) => c.id === id && c.joined);
+  if (!session) return;
+  send.follow = null;
+  send.followed = `claude:${id}`;
+  send.picked = { key: send.followed, name: session.name, followed: true };
+  toast(`Send to is now ${session.name}.`);
 }
 
 async function pollListeners() {
@@ -3931,7 +4014,7 @@ let claudeSettings = null; // {file, connected, addition, stamp, refused, warnin
 
 function showClaude() {
   const button = $('btn-claude');
-  button.hidden = !claudeSettings || !(claudeSettings.offered || claudeSettings.connected || claudeSettings.old);
+  button.hidden = !claudeSettings || !(claudeSettings.offered || claudeSettings.connected || claudeSettings.old || claudeSettings.blocked);
   button.textContent = claudeSettings && claudeSettings.connected ? 'Disconnect from Claude'
     : claudeSettings && claudeSettings.old ? 'Update Claude connection' : 'Connect to Claude';
   refreshSendTo();
@@ -3962,7 +4045,7 @@ $('btn-claude').addEventListener('click', async () => {
     ? `These entries are taken out of\n${found.file}\nEverything else in the file keeps its value and order. The waiting processes end.`
     : `This is added to\n${found.file}\nEverything else in the file keeps its value and order, and a copy of the file is kept beside it the first time. Each open Claude session then runs one small waiting process.`;
   $('claude-addition').textContent = found.addition;
-  $('claude-error').textContent = found.refused || found.warning || '';
+  $('claude-error').textContent = found.refused || (!found.connected && found.blocked) || found.warning || '';
   $('btn-claude-do').textContent = found.connected ? 'Disconnect' : found.old ? 'Update' : 'Connect';
   // From source nothing is connected, only taken out.
   $('btn-claude-do').disabled = Boolean(found.refused) || !(found.connected || found.offered);
@@ -4005,6 +4088,10 @@ async function sendSketch(ticked) {
   finishText();
   const to = chosenTo();
   if (to.off) return;
+  // A double click, or a key held down, must not start a second session.
+  if (to.start && performance.now() - send.startedAt < AGAIN_MS) return;
+  if (to.start && startsItself() && send.start.unjoined
+    && !(await confirmed('The session just started has not joined yet. Start another?', 'Start another'))) return;
   const waiting = eligible()[0];
   const sketch = doc;
   // What is on screen now, whatever is drawn, typed or switched while this runs.
@@ -4046,7 +4133,7 @@ async function sendSketch(ticked) {
       request.pages.push({ id: p.id, name: p.name, note: p.note || '', marked, drawn, original, layers: p.layers.filter((l) => l.visible && l !== base).map((l) => l.name), pins: pinsOf(p) });
     }
     const answer = to.start
-      ? await askClaude('claude_start', sketch.id, { choice, notes, pages: request.pages, folder: send.project, name: $('session-name').value })
+      ? await askClaude('claude_start', sketch.id, { choice, notes, pages: request.pages, folder: send.project, name: $('session-name').value, auto: startsItself(), remote: Boolean(send.remote) })
       : request.session
         ? await askClaude('claude_send', sketch.id, request)
         : await sendJson(`/api/sketches/${sketch.id}/send`, 'POST', request);
@@ -4054,6 +4141,11 @@ async function sendSketch(ticked) {
     if (answer.start) {
       send.last = { sketch: sketch.id, number: answer.send, many, name: 'a new Claude session', paste: answer.paste, start: answer.start, state: answer.state, problem: answer.problem };
       $('session-name').value = '';
+      // "Send to" follows to the new session unless something else is chosen before it has joined.
+      send.follow = { ref: answer.start, sketch: sketch.id, until: performance.now() + FOLLOW_MS };
+      // Known before the next poll says so.
+      send.start.unjoined = ['launching', 'asking'].includes(answer.state);
+      send.startedAt = performance.now();
     } else if (answer.queued) {
       send.last = { sketch: sketch.id, number: answer.send, many, name: to.name, paste: answer.paste };
     } else if (answer.delivered) {
@@ -4088,12 +4180,18 @@ async function sendSketch(ticked) {
   }
 }
 
+// A key that is held down presses a button that starts something once, not again and again.
+document.addEventListener('keydown', (event) => {
+  if (event.repeat && event.key === 'Enter' && event.target.closest
+    && event.target.closest('#btn-send, #btn-send-ticked, #btn-try-again, #btn-open-again, #dlg-ask button')) event.preventDefault();
+}, true);
 $('btn-send').addEventListener('click', () => sendSketch(false));
 $('btn-send-ticked').addEventListener('click', () => sendSketch(true));
 $('send-to').addEventListener('change', () => {
   const found = sendOptions().find((o) => o.key === $('send-to').value);
   if (!found) return;
   send.picked = { key: found.key, name: found.name };
+  send.follow = null;
   store('sendTo', send.picked);
   refreshSend();
 });
